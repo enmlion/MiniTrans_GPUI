@@ -4,9 +4,9 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.1.1`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.3.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
 
-构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。文件版本和产品版本的数值字段均为 `1,1,1,0`，字符串均为 `1.1.1`。
+构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。文件版本和产品版本的数值字段均为 `1,3,0,0`，字符串均为 `1.3.0`。
 
 主要依赖分层如下：
 
@@ -30,11 +30,11 @@ cargo run
 
 `cargo check` 检查编译，`cargo run` 构建并运行 GUI。
 
-Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.1.1.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
+Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.3.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
-`src/main.rs` 是模块根和主界面实现位置。它初始化 GPUI 与组件主题，构造 `MiniTrans` 根视图及其应用状态，并创建标题为 MiniTrans、初始尺寸为 920×680 的窗口。主页面、设置页面、查询状态、请求状态、结果状态和多个设置草稿都由这个根视图协调。
+`src/main.rs` 是模块根和主界面实现位置。它初始化 GPUI 与组件主题，构造 `MiniTrans` 根视图及其应用状态，并创建标题为 MiniTrans 的窗口。窗口初始尺寸为 800×620，最小尺寸为 760×560。主页面、设置页面、查询状态、请求状态、结果状态和多个设置草稿都由这个根视图协调。
 
 `main` 先安装 Rust panic hook，再协调 Windows 单实例。`src/single_instance.rs` 使用 Windows 平台机制判断实例，并将后续恢复请求传递给已有应用。应用初始化托盘后，托盘流程由 `src/tray.rs` 管理。托盘左键恢复主窗口，右键菜单提供划词开关、窗口恢复/设置和退出等操作。
 
@@ -50,9 +50,15 @@ Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build -
 - 语音播放状态、欢迎卡片交互状态及句子工具面板状态。
 - 后台任务的事件队列、取消标记和错误/进度状态。
 
-`render` 按当前页选择词典翻译工作区或设置内容，并与侧边栏组合。六个侧边栏页面分别对应词典翻译、翻译服务、提示词、常规偏好、外观与动效、缓存管理。缓存管理页面的实现位于 `cache_page.rs`，侧边栏交互位于 `sidebar.rs`，主滚动区域位于 `main_scroll.rs`。
+`render` 按当前页选择词典翻译工作区、设置内容或关于页，并与侧边栏组合。七个侧边栏页面分别对应词典翻译、翻译服务、提示词、常规偏好、外观与动效、缓存管理、关于。缓存管理页面的实现位于 `cache_page.rs`，侧边栏交互位于 `sidebar.rs`，主滚动区域位于 `main_scroll.rs`。
 
 页面切换由 `navigate_to` 一类入口集中协调。切换会停止语音、清除状态提示、关闭菜单，并将当前页面草稿按设置类型保存或恢复。服务、提示词、常规偏好和外观页面使用各自的保存流程。侧边栏折叠状态由设置存储层持久化。
+
+### 关于页与 Windows 更新
+
+首次进入「关于」页时，后台读取 `%LOCALAPPDATA%\MiniTrans\release_history.json`。若缺少当前版本正文，应用按该版本的 GitHub Release 标签自动尝试获取一次。失败时保留本地旧版日志，可点击「检查更新」重试。已有当前版本正文时，该按钮只查询最新 Release。版本行的展开状态和下载进度随根视图保留，切页后仍可查看。
+
+新版 Release 提供合适的 EXE 附件时，应用优先选择与版本号匹配的 `MiniTrans-Setup-<版本>.exe`。下载器检查来源、文件大小和 `MZ` 文件头，GitHub 提供 SHA-256 摘要时还会核对摘要。校验通过后，应用将进程 ID 和命名事件标识传给安装程序。新版 `installer/minitrans.iss` 在 `PrepareToInstall` 阶段发出就绪信号，应用收到信号后通过托盘退出。安装程序等待旧进程结束，完成安装后以原用户身份重新启动 MiniTrans。
 
 ## 4. 查询与结果状态流
 
@@ -99,7 +105,7 @@ flowchart TD
 
 ## 6. 侧边栏与动效
 
-`sidebar.rs` 管理六个页面按钮、焦点和可访问性语义。键盘导航支持 Up、Down、Home、End。折叠/展开会驱动宽度动效，并通过 `settings_store.rs` 保存折叠偏好。
+`sidebar.rs` 管理七个页面按钮、焦点和可访问性语义。键盘导航支持 Up、Down、Home、End。折叠/展开会驱动宽度动效，并通过 `settings_store.rs` 保存折叠偏好。
 
 `appearance_motion.rs` 集中处理字体、页面显示过渡和加载视觉。页面切换、欢迎卡片及侧栏动效会考虑减少动态效果偏好。资产图标位于 `assets/sidebar/`，主窗口和托盘图标位于 `assets/`。
 
@@ -217,6 +223,10 @@ TTS 主要边界如下：
 | --- | --- |
 | `src/main.rs` | 应用根视图、页面、查询方向与分类、词头卡片、TTS 目标选择、请求协调、窗口生命周期 |
 | `src/sidebar.rs` | 导航、键盘焦点、折叠状态及动效 |
+| `src/about.rs` | 版本信息、更新日志、下载进度和重试操作 |
+| `src/update_check.rs` | GitHub Release 查询、版本比较和日志持久化 |
+| `src/update_check/download.rs` | 安装包筛选、流式下载和校验 |
+| `src/update_install.rs` | 启动安装程序，确认就绪后请求退出 |
 | `src/main_scroll.rs` | 主内容滚动布局 |
 | `src/appearance_motion.rs` | 字体、显示过渡和加载效果 |
 | `src/cache_page.rs` | 缓存管理界面、操作状态和进度呈现 |
@@ -224,6 +234,7 @@ TTS 主要边界如下：
 | `src/dictionary_manager.rs` | 词典导入/下载管理 |
 | `src/model_client.rs` | 模型列表与翻译 SSE 请求 |
 | `src/explanation_cache.rs` | 解释缓存 schema、键、导入导出和统计 |
+| `src/lookup_counts.rs` | 在 `lookup_counts.sqlite` 中按词头累计主窗口和划词弹窗共享的偶遇次数，渲染计数标签 |
 | `src/cache_storage.rs` | 缓存位置与文件存储辅助 |
 | `src/cache_generation.rs` | 文本列表预览、批量生成、取消和重试辅助 |
 | `src/sentence_tools.rs` | 语法/写作工具的请求和结果校验 |
@@ -231,6 +242,7 @@ TTS 主要边界如下：
 | `src/settings_store.rs` | 设置文档读写和 credential store 协作 |
 | `src/tts.rs` | TTS 配置校验、HTTP/WebSocket 合成、音频缓存 |
 | `src/speech_playback.rs` | MP3 播放和 Windows 系统语音 |
+| `src/speech_wave.rs` | 朗读按钮的声波动画，关闭动效时显示静态声波图标 |
 | `src/selection.rs` | 选中文本处理入口 |
 | `src/selection_windows.rs` | 划词工具条与翻译弹窗、窗口消息和译文渲染 |
 | `src/selection_translation.rs` | 划词翻译查询、目标语言提示词和缓存读取 |

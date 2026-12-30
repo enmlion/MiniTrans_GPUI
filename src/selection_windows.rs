@@ -60,10 +60,11 @@ mod windows {
     };
 
     use crate::{
-        MiniTrans, appearance_motion, reading_typography,
+        MiniTrans, appearance_motion, lookup_counts, reading_typography,
         selection::{self, SelectionEvent},
         selection_translation::{self, TranslationResult},
         settings_store::AppearancePreferences,
+        speech_wave,
     };
 
     const TOOLBAR_SHADOW_BLUR: f32 = 4.;
@@ -466,6 +467,8 @@ mod windows {
         appearance: AppearancePreferences,
         selected: Option<Selection>,
         sentence_selection: bool,
+        lookup_generation: u64,
+        lookup_count: Option<u32>,
         visible: Rc<Cell<bool>>,
         pinned: bool,
         generation: u64,
@@ -553,6 +556,8 @@ mod windows {
                 appearance: AppearancePreferences::default(),
                 selected: None,
                 sentence_selection: false,
+                lookup_generation: 0,
+                lookup_count: None,
                 visible: Rc::new(Cell::new(false)),
                 pinned: false,
                 generation: 0,
@@ -586,6 +591,9 @@ mod windows {
             let anchor = selected.anchor;
             self.source_scroll.set_offset(point(px(0.), px(0.)));
             self.sentence_selection = is_popup_sentence(&selected.text);
+            // A refresh or language change keeps the same selection.
+            self.lookup_generation = self.lookup_generation.wrapping_add(1);
+            self.lookup_count = None;
             self.selected = Some(selected);
             self.visible.set(true);
             self.start_translation(false, window, cx);
@@ -706,6 +714,7 @@ mod windows {
                                     false
                                 }
                             };
+                            view.record_lookup(cx);
                             cx.notify();
                             keep_receiving
                         })
@@ -714,6 +723,35 @@ mod windows {
                         break;
                     }
                 }
+            })
+            .detach();
+        }
+
+        fn record_lookup(&mut self, cx: &mut Context<Self>) {
+            if self.sentence_selection
+                || self.lookup_count.is_some()
+                || self.error.is_some()
+                || !self.result_text.plain.chars().any(char::is_alphanumeric)
+            {
+                return;
+            }
+            let Some(selection) = &self.selected else {
+                return;
+            };
+            // Reserve this lookup before the next streaming delta can arrive.
+            self.lookup_count = Some(0);
+            let generation = self.lookup_generation;
+            let task = lookup_counts::record(&selection.text, cx);
+            cx.spawn(async move |view, cx| {
+                let count = task.await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.visible.get() && view.lookup_generation == generation {
+                        view.lookup_count = Some(count);
+                        if count >= 2 {
+                            cx.notify();
+                        }
+                    }
+                });
             })
             .detach();
         }
@@ -925,7 +963,10 @@ mod windows {
                 .unwrap_or_default();
             let sentence_selection = self.sentence_selection;
             let chinese_word = !sentence_selection && contains_han(&source);
-            let speech_active = self.main_view.read(cx).selection_speech_active(&source);
+            let main_view = self.main_view.read(cx);
+            let speech_active = main_view.selection_speech_active(&source);
+            let speech_playing = speech_active && main_view.speech_playing();
+            let speech_motion = main_view.speech_motion_level();
             let busy = self.request.is_some();
             let line_height = font_size * 1.53;
             let result = if self.translation.is_empty() && busy {
@@ -1050,21 +1091,29 @@ mod windows {
                 )
                 .when(!sentence_selection, |row| {
                     row.when_some(self.result_text.part_of_speech.clone(), |row, pos| {
-                        row.child(
+                        row.w_full().min_w_0().child(
                             div()
                                 .flex_none()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap_x(px(8.))
-                                .gap_y(px(4.))
+                                .gap_y(px(2.))
+                                .line_height(px(14.))
                                 .when(!pos.is_empty(), |meta| {
                                     meta.child(
                                         div()
-                                            .rounded_full()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .line_clamp(2)
+                                            .text_ellipsis()
+                                            .rounded(px(8.))
                                             .bg(rgb(0xf2f2f7))
                                             .px(px(7.))
-                                            .py(px(2.))
+                                            .py(px(1.))
                                             .text_size(px(11.))
                                             .text_color(rgb(0x6e6e73))
                                             .child(pos),
@@ -1190,24 +1239,35 @@ mod windows {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().when(self.cached, |this| {
-                    this.child(
-                        div()
-                            .rounded_full()
-                            .bg(rgb(0xf2f2f7))
-                            .px(px(7.))
-                            .py(px(2.))
-                            .text_size(px(10.))
-                            .text_color(rgb(0x6e6e73))
-                            .child("已缓存"),
-                    )
-                }))
                 .child(
                     div()
                         .flex()
                         .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .when(self.cached, |this| {
+                            this.child(
+                                div()
+                                    .rounded_full()
+                                    .bg(rgb(0xf2f2f7))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(0x6e6e73))
+                                    .child("已缓存"),
+                            )
+                        })
+                        .when_some(self.lookup_count.filter(|&count| count >= 2), |row, count| {
+                            row.child(lookup_counts::badge(count))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
                         .gap(px(3.))
-                        .child(
+                        .child(speech_wave::render(
                             footer_button("selection-read", IconName::Volume2, "朗读原文")
                                 .disabled(self.selected.is_none())
                                 .when(speech_active, |button| {
@@ -1218,7 +1278,10 @@ mod windows {
                                     )
                                 })
                                 .on_click(cx.listener(|view, _, _, cx| view.speak(cx))),
-                        )
+                            "selection-read-wave",
+                            speech_playing,
+                            speech_motion,
+                        ))
                         .child(
                             footer_button(
                                 "selection-copy-result",

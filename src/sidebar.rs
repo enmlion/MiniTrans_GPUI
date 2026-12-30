@@ -6,9 +6,9 @@ use gpui::{
 };
 use gpui_component::{Icon, tooltip::Tooltip};
 
-use crate::{MiniTrans, PAGES, settings_store};
+use crate::{ABOUT_PAGE, MiniTrans, PAGES, settings_store};
 
-const BRAND_ICON: &[u8] = include_bytes!("../assets/sidebar/settings-2.svg");
+const APPEARANCE_ICON: &[u8] = include_bytes!("../assets/sidebar/sparkles.svg");
 const COLLAPSE_ICON: &[u8] = include_bytes!("../assets/sidebar/panel-left-close.svg");
 const EXPAND_ICON: &[u8] = include_bytes!("../assets/sidebar/panel-left-open.svg");
 const PAGE_ICONS: [&[u8]; PAGES.len()] = [
@@ -16,14 +16,19 @@ const PAGE_ICONS: [&[u8]; PAGES.len()] = [
     include_bytes!("../assets/sidebar/languages.svg"),
     include_bytes!("../assets/sidebar/message-square-text.svg"),
     include_bytes!("../assets/sidebar/sliders-horizontal.svg"),
-    include_bytes!("../assets/sidebar/sparkles.svg"),
+    APPEARANCE_ICON,
     include_bytes!("../assets/sidebar/database.svg"),
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>
+    </svg>"#,
 ];
 const WIDTH_TRANSITION: Duration = Duration::from_millis(180);
 
 pub(super) struct SidebarState {
     toggle_focus: FocusHandle,
     page_focus: [FocusHandle; PAGES.len()],
+    page_scroll: gpui::ScrollHandle,
     animation: Option<(Instant, f32)>,
 }
 
@@ -32,6 +37,7 @@ impl SidebarState {
         Self {
             toggle_focus: cx.focus_handle(),
             page_focus: std::array::from_fn(|_| cx.focus_handle()),
+            page_scroll: gpui::ScrollHandle::new(),
             animation: None,
         }
     }
@@ -88,18 +94,7 @@ impl MiniTrans {
             .gap(px(3.))
             .pt(px(2.))
             .pb(px(16.))
-            .child(
-                div()
-                    .size(px(22.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .bg(rgb(0xe3efff))
-                    .text_color(rgb(0x007aff))
-                    .child(icon(BRAND_ICON, 20.)),
-            )
+            .child(crate::about::app_icon(22.).flex_shrink_0())
             .child(
                 div()
                     .flex_1()
@@ -142,93 +137,107 @@ impl MiniTrans {
             .position(|focus| focus.is_focused(window));
         let tab_stop = focused_page.unwrap_or(self.page);
         let interactive = !self.collapsed;
+        let page_row = |index: usize| {
+            let label = PAGES[index];
+            let source = PAGE_ICONS[index];
+            let selected = self.page == index;
+            div()
+                .id(("sidebar-page", index))
+                .w_full()
+                .h(px(44.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .px(px(10.))
+                .gap(px(9.))
+                .rounded(px(9.))
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .whitespace_nowrap()
+                .text_color(rgb(if selected { 0x007aff } else { 0x5d5d62 }))
+                .when(selected, |row| {
+                    row.bg(rgb(0xffffff))
+                        .font_weight(FontWeight(600.))
+                        .shadow(vec![selection_shadow()])
+                })
+                .when(interactive, |row| {
+                    let focus = &self.sidebar.page_focus[index];
+                    row.role(Role::Tab)
+                        .aria_label(label)
+                        .aria_selected(selected)
+                        .track_focus(focus)
+                        .tab_index(0)
+                        .tab_stop(index == tab_stop)
+                        .cursor_pointer()
+                        .focus_visible(move |style| {
+                            let mut shadows = Vec::new();
+                            if selected {
+                                shadows.push(selection_shadow());
+                            }
+                            shadows.push(focus_shadow());
+                            style.shadow(shadows)
+                        })
+                        .when(!selected, |row| {
+                            row.hover(|style| {
+                                style
+                                    .bg(hsla(0., 0., 0., 0.045))
+                                    .text_color(rgb(0x1d1d1f))
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_to(index, window, cx);
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                if event.keystroke.modifiers.modified()
+                                    || window.default_prevented()
+                                {
+                                    return;
+                                }
+                                let last = PAGES.len() - 1;
+                                let target = match event.keystroke.key.as_str() {
+                                    "up" => index.saturating_sub(1),
+                                    "down" => (index + 1).min(last),
+                                    "home" => 0,
+                                    "end" => last,
+                                    _ => return,
+                                };
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                if target < ABOUT_PAGE {
+                                    this.sidebar.page_scroll.scroll_to_item(target);
+                                }
+                                this.sidebar.page_focus[target].focus(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                })
+                .child(icon(source, 19.))
+                .child(label)
+        };
         div()
             .id("settings-sidebar-navigation")
+            .flex_1()
+            .min_h(px(0.))
             .flex()
             .flex_col()
             .gap(px(4.))
             .when(interactive, |this| {
                 this.role(Role::TabList).aria_label("设置分类")
             })
-            .children(
-                PAGES
-                    .iter()
-                    .zip(PAGE_ICONS)
-                    .enumerate()
-                    .map(|(index, (&label, source))| {
-                        let selected = self.page == index;
-                        div()
-                            .id(("sidebar-page", index))
-                            .w_full()
-                            .h(px(44.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .px(px(10.))
-                            .gap(px(9.))
-                            .rounded(px(9.))
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .whitespace_nowrap()
-                            .text_color(rgb(if selected { 0x007aff } else { 0x5d5d62 }))
-                            .when(selected, |row| {
-                                row.bg(rgb(0xffffff))
-                                    .font_weight(FontWeight(600.))
-                                    .shadow(vec![selection_shadow()])
-                            })
-                            .when(interactive, |row| {
-                                let focus = &self.sidebar.page_focus[index];
-                                row.role(Role::Tab)
-                                    .aria_label(label)
-                                    .aria_selected(selected)
-                                    .track_focus(focus)
-                                    .tab_index(0)
-                                    .tab_stop(index == tab_stop)
-                                    .cursor_pointer()
-                                    .focus_visible(move |style| {
-                                        let mut shadows = Vec::new();
-                                        if selected {
-                                            shadows.push(selection_shadow());
-                                        }
-                                        shadows.push(focus_shadow());
-                                        style.shadow(shadows)
-                                    })
-                                    .when(!selected, |row| {
-                                        row.hover(|style| {
-                                            style
-                                                .bg(hsla(0., 0., 0., 0.045))
-                                                .text_color(rgb(0x1d1d1f))
-                                        })
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.navigate_to(index, window, cx);
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                            if event.keystroke.modifiers.modified()
-                                                || window.default_prevented()
-                                            {
-                                                return;
-                                            }
-                                            let last = PAGES.len() - 1;
-                                            let target = match event.keystroke.key.as_str() {
-                                                "up" => index.saturating_sub(1),
-                                                "down" => (index + 1).min(last),
-                                                "home" => 0,
-                                                "end" => last,
-                                                _ => return,
-                                            };
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                            this.sidebar.page_focus[target].focus(window, cx);
-                                            cx.notify();
-                                        },
-                                    ))
-                            })
-                            .child(icon(source, 19.))
-                            .child(label)
-                    }),
+            .child(
+                div()
+                    .id("sidebar-primary-pages")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar.page_scroll)
+                    .children((0..ABOUT_PAGE).map(&page_row)),
             )
+            .child(page_row(ABOUT_PAGE))
     }
 
     pub(super) fn sidebar_button(
@@ -285,6 +294,10 @@ impl MiniTrans {
                     }))
             })
     }
+}
+
+pub(crate) fn appearance_icon(size: f32) -> Icon {
+    icon(APPEARANCE_ICON, size)
 }
 
 fn icon(source: &[u8], size: f32) -> Icon {

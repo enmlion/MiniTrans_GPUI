@@ -75,7 +75,8 @@ mod native {
         Win32::{
             Media::Speech::{
                 ISpObjectTokenCategory, ISpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML,
-                SPF_PURGEBEFORESPEAK, SPRS_DONE, SPVOICESTATUS, SpObjectTokenCategory, SpVoice,
+                SPF_PURGEBEFORESPEAK, SPRS_DONE, SPRS_IS_SPEAKING, SPVOICESTATUS,
+                SpObjectTokenCategory, SpVoice,
             },
             System::Com::{
                 CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -99,7 +100,11 @@ mod native {
         Ok(None)
     }
 
-    pub fn play_mp3(bytes: Vec<u8>, cancelled: &AtomicBool) -> Result<(), String> {
+    pub fn play_mp3(
+        bytes: Vec<u8>,
+        cancelled: &AtomicBool,
+        started: impl FnOnce(),
+    ) -> Result<(), String> {
         let Some(_output) = wait_for_output(cancelled)? else {
             return Ok(());
         };
@@ -129,12 +134,19 @@ mod native {
 
         mci_text("play minitrans_speech", &mut [])
             .map_err(|error| format!("MP3 播放失败：{error}"))?;
+        let mut started = Some(started);
         while !cancelled.load(Ordering::Acquire) {
             let mut mode = [0; 32];
             mci_text("status minitrans_speech mode", &mut mode)
                 .map_err(|error| format!("无法读取 MP3 播放状态：{error}"))?;
-            if wide_text(&mode).trim().eq_ignore_ascii_case("stopped") {
+            let mode = wide_text(&mode);
+            if mode.trim().eq_ignore_ascii_case("stopped") {
                 break;
+            }
+            if mode.trim().eq_ignore_ascii_case("playing")
+                && let Some(notify) = started.take()
+            {
+                notify();
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -195,6 +207,7 @@ mod native {
         british: bool,
         rate: f32,
         cancelled: &AtomicBool,
+        started: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(_output) = wait_for_output(cancelled)? else {
             return Ok(());
@@ -222,6 +235,7 @@ mod native {
         // The UTF-16 text lives through Speak and its text is explicitly treated as plain text.
         unsafe { voice.Speak(PCWSTR(text.as_ptr()), flags, None) }
             .map_err(|_| "无法开始系统朗读。")?;
+        let mut started = Some(started);
         loop {
             if cancelled.load(Ordering::Acquire) {
                 let purge = flags | SPF_PURGEBEFORESPEAK.0 as u32;
@@ -237,6 +251,11 @@ mod native {
                     .hrLastResult
                     .ok()
                     .map_err(|_| "系统朗读失败。".into());
+            }
+            if status.dwRunningState == SPRS_IS_SPEAKING.0 as u32
+                && let Some(notify) = started.take()
+            {
+                notify();
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -289,7 +308,11 @@ mod native {
 pub use native::{play_mp3, speak_system};
 
 #[cfg(not(windows))]
-pub fn play_mp3(_: Vec<u8>, _: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+pub fn play_mp3(
+    _: Vec<u8>,
+    _: &std::sync::atomic::AtomicBool,
+    _: impl FnOnce(),
+) -> Result<(), String> {
     Err("当前平台未配置 MP3 播放器。".into())
 }
 
@@ -299,6 +322,7 @@ pub fn speak_system(
     _: bool,
     _: f32,
     _: &std::sync::atomic::AtomicBool,
+    _: impl FnOnce(),
 ) -> Result<(), String> {
     Err("当前平台未配置系统朗读引擎。".into())
 }

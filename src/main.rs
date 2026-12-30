@@ -24,6 +24,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+mod about;
 mod appearance_motion;
 mod cache_generation;
 mod cache_page;
@@ -31,6 +32,7 @@ mod cache_storage;
 mod dictionary;
 mod dictionary_manager;
 mod explanation_cache;
+mod lookup_counts;
 mod main_scroll;
 #[cfg(target_os = "windows")]
 mod main_window_icon;
@@ -45,9 +47,12 @@ mod sidebar;
 #[cfg(target_os = "windows")]
 mod single_instance;
 mod speech_playback;
+mod speech_wave;
 #[cfg(target_os = "windows")]
 mod tray;
 mod tts;
+mod update_check;
+mod update_install;
 
 fn render_ai_output(
     text: &str,
@@ -1981,14 +1986,16 @@ fn is_sentence_candidate(text: &str) -> bool {
         || (words >= 3 && !FIXED_DICTIONARY_PHRASES.contains(&normalized.as_str()))
 }
 
-const PAGES: [&str; 6] = [
+const PAGES: [&str; 7] = [
     "词典翻译",
     "翻译服务",
     "提示词",
     "常规偏好",
     "外观与动效",
     "缓存管理",
+    "关于",
 ];
+const ABOUT_PAGE: usize = PAGES.len() - 1;
 const API_MODES: [&str; 5] = [
     "OpenAI Chat Completions 兼容",
     "OpenAI Responses API 兼容",
@@ -2292,6 +2299,9 @@ fn local_hour() -> u16 {
 
 struct MiniTrans {
     cache_page: cache_page::CachePage,
+    update_state: update_check::UpdateState,
+    install_state: about::InstallState,
+    release_history: about::ReleaseHistory,
     page: usize,
     collapsed: bool,
     sidebar: sidebar::SidebarState,
@@ -2371,6 +2381,8 @@ struct MiniTrans {
     result: bool,
     dictionary_stage_generation: u64,
     result_query: String,
+    counted_generation: Option<u64>,
+    lookup_count: u32,
     sentence_mode: bool,
     translation_only_mode: bool,
     sentence_tool_panel: Option<SentenceToolPanel>,
@@ -2481,6 +2493,7 @@ struct ActiveSpeech {
     source: SpeechSource,
     key: speech_playback::PlaybackKey,
     cancelled: Arc<AtomicBool>,
+    playing: bool,
 }
 
 impl Drop for MiniTrans {
@@ -2717,6 +2730,14 @@ impl MiniTrans {
         self.speech_active(text, SpeechSource::Selection)
     }
 
+    pub(crate) fn speech_playing(&self) -> bool {
+        self.speech.as_ref().is_some_and(|active| active.playing)
+    }
+
+    pub(crate) fn speech_motion_level(&self) -> usize {
+        self.saved_appearance.motion_level
+    }
+
     pub(crate) fn stop_selection_speech(&mut self, cx: &mut Context<Self>) {
         if self.speech.as_ref().is_some_and(|active| active.source == SpeechSource::Selection) {
             self.stop_speech();
@@ -2799,11 +2820,13 @@ impl MiniTrans {
                 sentence_generation: self.speech_sentence_generation(source),
             },
             cancelled: cancelled.clone(),
+            playing: false,
         });
         if preview {
             self.speech_message = "正在朗读…".into();
         }
         let worker_cancelled = cancelled.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let task = cx.background_executor().spawn(async move {
             let audio = if system_engine {
                 None
@@ -2821,17 +2844,31 @@ impl MiniTrans {
             if worker_cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
+            let started = move || {
+                let _ = started_tx.send(());
+            };
             match audio {
-                Some(audio) => speech_playback::play_mp3(audio, &worker_cancelled),
+                Some(audio) => speech_playback::play_mp3(audio, &worker_cancelled, started),
                 None => speech_playback::speak_system(
                     &text,
                     british,
                     preferences.tts_rate,
                     &worker_cancelled,
+                    started,
                 ),
             }
         });
         cx.spawn(async move |entity, cx| {
+            if started_rx.await.is_ok() {
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(active) = this.speech.as_mut()
+                        && Arc::ptr_eq(&active.cancelled, &cancelled)
+                    {
+                        active.playing = true;
+                        cx.notify();
+                    }
+                });
+            }
             let result = task.await;
             let _ = entity.update(cx, |this, cx| {
                 if this
@@ -3623,6 +3660,28 @@ impl MiniTrans {
         self.pronounce_result(generation, text, cx);
     }
 
+    fn record_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.sentence_mode || self.counted_generation.is_some() {
+            return;
+        }
+        // A refresh can change ai_generation while the same lookup is being saved.
+        let generation = self.ai_generation;
+        self.counted_generation = Some(generation);
+        let count = lookup_counts::record(&self.result_query, cx);
+        cx.spawn(async move |entity, cx| {
+            let count = count.await;
+            if count >= 2 {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.result && this.counted_generation == Some(generation) {
+                        this.lookup_count = count;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn submit_explanation(
         &mut self,
         force_refresh: bool,
@@ -3642,6 +3701,10 @@ impl MiniTrans {
         }
         self.stop_speech();
         let same_query = self.result_query == trimmed;
+        if user_submit || !same_query {
+            self.counted_generation = None;
+            self.lookup_count = 0;
+        }
         self.result_query = trimmed.to_string();
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
@@ -3672,6 +3735,7 @@ impl MiniTrans {
             self.close_sentence_tool(cx);
         }
         if !sentence_mode && let Some(entry) = local_entry {
+            self.record_lookup(cx);
             self.pronounce_result(generation, entry.word, cx);
         }
         let manual_dictionary_ai = self.saved_reading.dictionary_ai_mode == "manual";
@@ -3959,6 +4023,9 @@ impl MiniTrans {
                             }
                         }
                     }
+                    if this.chinese_headword.is_some() || !this.ai_text.trim().is_empty() {
+                        this.record_lookup(cx);
+                    }
                     cx.notify();
                     !finished
                 });
@@ -4027,7 +4094,9 @@ impl MiniTrans {
             .py_3()
             .child(
                 div()
-                    .w(px(150.))
+                    .w(gpui::relative(0.25))
+                    .min_w(px(120.))
+                    .max_w(px(150.))
                     .flex_shrink_0()
                     .text_sm()
                     .font_medium()
@@ -4279,21 +4348,19 @@ impl MiniTrans {
             .when(compact, |body| body.child(Self::settings_separator()))
             .child(
                 div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
                     .text_color(gpui::rgb(0x64748b))
-                    .when(compact, |row| {
-                        row.flex()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .child("AI 缓存")
-                            .child(cache_status)
-                    })
-                    .when(!compact, |row| {
-                        row.text_sm().child(format!("AI 缓存：{cache_status}"))
-                    }),
+                    .when(compact, |row| row.text_xs())
+                    .when(!compact, |row| row.text_sm())
+                    .child("词库路径")
+                    .child(format!("AI 缓存{cache_status}")),
             )
             .child(
                 div()
+                    .min_w(px(0.))
+                    .whitespace_normal()
                     .text_xs()
                     .text_color(gpui::rgb(0x64748b))
                     .child(self.dictionary_path.clone()),
@@ -4573,11 +4640,16 @@ impl MiniTrans {
             .child(Self::preference_row(
                 "译文动效",
                 "译文到达后的段落入场效果",
-                div().flex().items_center().gap_2().child(preview).child(
-                    Select::new(&self.text_reveal_style)
-                        .accessibility_label("译文动效")
-                        .w(px(160.)),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Select::new(&self.text_reveal_style)
+                            .accessibility_label("译文动效")
+                            .w(px(160.)),
+                    )
+                    .child(preview),
             ))
             .child(Self::settings_separator())
             .child(Self::preference_row(
@@ -4891,16 +4963,19 @@ impl MiniTrans {
                 let model_control = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(Select::new(&self.model_suggestions).w_full())
+                    .gap_1()
+                    .child(Select::new(&self.model_suggestions).w_full().min_w(px(0.)))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Input::new(&self.model).w_full())
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(Input::new(&self.model).w_full()),
+                            )
                             .child(
                                 feedback_button("fetch-models")
+                                    .flex_shrink_0()
                                     .icon(Icon::new(gpui_kit_assets::IconName::RefreshCw))
                                     .label(if self.model_fetching {
                                         "获取中…"
@@ -4958,7 +5033,11 @@ impl MiniTrans {
                     "接口配置",
                     "API 密钥保存在 Windows 凭据管理器中。",
                     div().flex().flex_col()
-                        .child(Self::setting_row("API 模式", Select::new(&self.api_mode).w_full()))
+                        .child(Self::setting_row("API 模式", div().flex().flex_col().gap_1()
+                            .child(Select::new(&self.api_mode).w_full())
+                            .child(div().text_xs().text_color(gpui::rgb(0x64748b)).child(
+                                "切换模式会填入对应默认值并清空待保存的密钥。保存前请核对地址。",
+                            ))))
                         .child(Self::settings_separator())
                         .child(Self::setting_row("API 密钥", key_control))
                         .child(Self::settings_separator())
@@ -4966,12 +5045,12 @@ impl MiniTrans {
                         .child(Self::settings_separator())
                         .child(Self::setting_row("API 路径", div().flex().flex_col().gap_1()
                             .child(Input::new(&self.path).w_full())
-                            .child(div().text_xs().text_color(gpui::rgb(0x94a3b8)).child(format!("预览：{preview}")))))
+                            .child(div().min_w(px(0.)).whitespace_normal().text_xs()
+                                .text_color(gpui::rgb(0x94a3b8)).child(format!("预览：{preview}")))))
                         .child(Self::settings_separator())
                         .child(Self::setting_row("模型名称", model_control))
                         .child(Self::settings_separator())
                         .child(reasoning_control)
-                        .child(div().pt_2().text_xs().text_color(gpui::rgb(0x64748b)).child("切换模式会填入对应默认值并清空待保存的密钥。保存前请核对地址。"))
                         .into_any_element()
                 ).into_any_element()
             }
@@ -5004,7 +5083,7 @@ impl MiniTrans {
                                     })),
                             ),
                     )
-                    .child(Textarea::new(&self.prompt).h(px(360.)).p_3())
+                    .child(Textarea::new(&self.prompt).h(px(360.)).p_3().pb(px(20.)))
                     .child(
                         div()
                             .text_xs()
@@ -5071,6 +5150,7 @@ impl MiniTrans {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_3()
                     .pb_4()
@@ -5086,12 +5166,13 @@ impl MiniTrans {
                             .rounded_lg()
                             .bg(gpui::rgb(0xeaf2ff))
                             .text_color(gpui::rgb(0x3478e5))
-                            .child(Icon::new(match page {
-                                1 => gpui_kit_assets::IconName::Languages,
-                                2 => gpui_kit_assets::IconName::MessageCircle,
-                                5 => gpui_kit_assets::IconName::Database,
-                                _ => gpui_kit_assets::IconName::Settings2,
-                            })),
+                            .child(match page {
+                                1 => Icon::new(gpui_kit_assets::IconName::Languages),
+                                2 => Icon::new(gpui_kit_assets::IconName::MessageCircle),
+                                4 => crate::sidebar::appearance_icon(19.),
+                                5 => Icon::new(gpui_kit_assets::IconName::Database),
+                                _ => Icon::new(gpui_kit_assets::IconName::Settings2),
+                            }),
                     )
                     .child(
                         div()
@@ -5122,7 +5203,7 @@ impl MiniTrans {
             )
             .child(main_scroll::vertical(
                 format!("settings-scroll-{page}"),
-                div().flex_none().child(content),
+                div().flex_none().w_full().min_w(px(0.)).child(content),
                 window,
                 cx,
             ))
@@ -5134,11 +5215,14 @@ impl MiniTrans {
                         .border_t_1()
                         .border_color(gpui::rgb(0xe2e8f0))
                         .flex()
+                        .flex_shrink_0()
+                        .gap_3()
                         .items_center()
                         .justify_between()
-                        .child(footer_status_element)
+                        .child(div().flex_1().min_w(px(0.)).child(footer_status_element))
                         .child(
                             feedback_button("save")
+                                .flex_shrink_0()
                                 .label(
                                     if (page == 1 && self.settings_saving)
                                         || (page == 2 && self.prompt_saving)
@@ -5221,24 +5305,16 @@ impl MiniTrans {
                 .when(active, |button| button.bg(gpui::rgba(0x007aff14)))
         };
         let animate_speech_button = |button: Button, id: &'static str, active: bool| {
-            if active && appearance.motion_level != 0 {
-                button
-                    .with_animation(
-                        format!("{id}-speech-active"),
-                        Animation::new(std::time::Duration::from_millis(900))
-                            .repeat()
-                            .with_max_fps(12.0),
-                        |button, progress| {
-                            button.opacity(0.88 + 0.12 * (std::f32::consts::PI * progress).sin())
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                button.into_any_element()
-            }
+            speech_wave::render(
+                button,
+                id,
+                active && self.speech_playing(),
+                self.speech_motion_level(),
+            )
         };
         let input = Textarea::new(&self.query)
             .small()
+            .placeholder_color(gpui::rgb(0xaeaeb2))
             .when(!self.result, |input| input.h(px(72.)))
             .text_size(px(16.))
             .line_height(px(if self.result { 20. } else { 22. }))
@@ -5793,6 +5869,8 @@ impl MiniTrans {
             .flex()
             .flex_col()
             .flex_none()
+            .w_full()
+            .min_w(px(0.))
             .gap_3()
             .when(sentence_mode || !result_has_chinese || self.chinese_headword.is_some(), |this| this.child(
                 div()
@@ -6201,17 +6279,23 @@ impl MiniTrans {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .min_w(px(0.))
                                     .gap_2()
                                     .when(self.ai_cache_hit, |this| {
                                         this.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(gpui::rgb(0x4b8c66))
                                                 .child("缓存命中"),
                                         )
                                     })
+                                    .when(self.lookup_count >= 2, |this| {
+                                        this.child(lookup_counts::badge(self.lookup_count))
+                                    })
                                     .child(
                                         feedback_button("refresh-ai-explanation")
+                                            .flex_shrink_0()
                                             .accessibility_label(if self.ai_text.is_empty() && self.ai_status.is_empty() { "AI 深度讲解" } else { "重新讲解" })
                                             .child(
                                                 div()
@@ -6293,6 +6377,8 @@ impl MiniTrans {
                     "dictionary-welcome-scroll",
                     div()
                         .flex_none()
+                        .w_full()
+                        .min_w(px(0.))
                         .min_h_full()
                         .flex()
                         .flex_col()
@@ -6415,6 +6501,7 @@ impl MiniTrans {
             )
             .child(
                 div()
+                    .when(self.result, |slot| slot.flex_shrink_0())
                     .when(!self.result, |slot| {
                         slot.flex_1().min_h(px(0.)).flex().flex_col()
                     })
@@ -6452,6 +6539,39 @@ impl Render for MiniTrans {
         let sidebar = self.render_sidebar(window, cx);
         let body: gpui::AnyElement = if self.page == 0 {
             self.render_dictionary(window, cx).into_any_element()
+        } else if self.page == ABOUT_PAGE {
+            self.ensure_release_history(cx);
+            div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .min_h(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_3()
+                        .pb_4()
+                        .when(self.collapsed, |header| {
+                            header.child(self.sidebar_button("expand-sidebar-about", true, cx))
+                        })
+                        .text_xl()
+                        .font_semibold()
+                        .text_color(gpui::rgb(0x1d1d1f))
+                        .child(PAGES[ABOUT_PAGE]),
+                )
+                .child(main_scroll::vertical(
+                    "about-scroll",
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(self.render_about(cx)),
+                    window,
+                    cx,
+                ))
+                .into_any_element()
         } else {
             self.render_settings(window, cx).into_any_element()
         };
@@ -6577,12 +6697,13 @@ fn main() {
                 theme.tokens.scrollbar_thumb = gpui::Hsla::from(gpui::rgb(0xd1d5db)).into();
                 theme.tokens.scrollbar_thumb_hover = gpui::Hsla::from(gpui::rgb(0xbfc5ce)).into();
             });
-            let bounds = Bounds::centered(None, size(px(920.), px(680.)), cx);
+            let bounds = Bounds::centered(None, size(px(800.0), px(620.0)), cx);
             let startup_view = std::rc::Rc::new(std::cell::OnceCell::new());
             let main_view = startup_view.clone();
             let main = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(760.0), px(560.0))),
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("MiniTrans".into()),
                         ..Default::default()
@@ -6779,6 +6900,9 @@ fn main() {
                                 .unwrap_or(1);
                         let mut state = MiniTrans {
                             cache_page: cache_page::CachePage::new(window, cx),
+                            update_state: update_check::initial_state(),
+                            install_state: about::InstallState::Idle,
+                            release_history: about::ReleaseHistory::default(),
                             page: 0,
                             collapsed: settings_store::load_sidebar_collapsed(),
                             sidebar: sidebar::SidebarState::new(cx),
@@ -6976,6 +7100,8 @@ fn main() {
                             result: false,
                             dictionary_stage_generation: 0,
                             result_query: String::new(),
+                            counted_generation: None,
+                            lookup_count: 0,
                             sentence_mode: false,
                             translation_only_mode: false,
                             sentence_tool_panel: None,

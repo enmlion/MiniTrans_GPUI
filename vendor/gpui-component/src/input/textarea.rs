@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, DefiniteLength, Entity, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled,
+    App, DefiniteLength, Entity, Hsla, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled,
     Window, prelude::FluentBuilder as _,
 };
 
@@ -19,6 +19,7 @@ pub struct Textarea {
     style: StyleRefinement,
     size: Size,
     height: Option<DefiniteLength>,
+    placeholder_color: Option<Hsla>,
     appearance: bool,
     bordered: bool,
     disabled: bool,
@@ -73,6 +74,7 @@ impl Textarea {
             style: StyleRefinement::default(),
             size: Size::default(),
             height: None,
+            placeholder_color: None,
             appearance: true,
             bordered: true,
             disabled: false,
@@ -91,6 +93,12 @@ impl Textarea {
 
     pub fn h(mut self, height: impl Into<DefiniteLength>) -> Self {
         self.height = Some(height.into());
+        self
+    }
+
+    /// Override the placeholder color for this textarea only.
+    pub fn placeholder_color(mut self, color: impl Into<Hsla>) -> Self {
+        self.placeholder_color = Some(color.into());
         self
     }
 
@@ -204,6 +212,7 @@ impl Textarea {
             .role(self.role)
             .with_size(self.size)
             .when_some(self.height, |this, height| this.h(height))
+            .when_some(self.placeholder_color, |this, color| this.placeholder_color(color))
             .when_some(self.accessibility_id, |this, id| this.accessibility_id(id))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             .when_some(self.context_menu_builder, |this, build| {

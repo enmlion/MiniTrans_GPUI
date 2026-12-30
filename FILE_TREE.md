@@ -24,6 +24,7 @@ MiniTrans_GPUI/
 │   └── minitrans.iss
 ├── README.md
 ├── src/
+│   ├── about.rs
 │   ├── appearance_motion.rs
 │   ├── cache_generation.rs
 │   ├── cache_page.rs
@@ -31,6 +32,7 @@ MiniTrans_GPUI/
 │   ├── dictionary.rs
 │   ├── dictionary_manager.rs
 │   ├── explanation_cache.rs
+│   ├── lookup_counts.rs
 │   ├── main.rs
 │   ├── main_scroll.rs
 │   ├── main_window_icon.rs
@@ -44,8 +46,13 @@ MiniTrans_GPUI/
 │   ├── sidebar.rs
 │   ├── single_instance.rs
 │   ├── speech_playback.rs
+│   ├── speech_wave.rs
 │   ├── tray.rs
-│   └── tts.rs
+│   ├── tts.rs
+│   ├── update_check/
+│   │   └── download.rs
+│   ├── update_check.rs
+│   └── update_install.rs
 ├── TECHNICAL.md
 └── vendor/
     ├── gpui-base/

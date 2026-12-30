@@ -233,6 +233,7 @@ pub struct Input {
     prefix: Option<AnyElement>,
     suffix: Option<AnyElement>,
     height: Option<DefiniteLength>,
+    placeholder_color: Option<Hsla>,
     appearance: bool,
     cleanable: bool,
     mask_toggle: bool,
@@ -349,6 +350,7 @@ impl Input {
             prefix: None,
             suffix: None,
             height: None,
+            placeholder_color: None,
             appearance: true,
             cleanable: false,
             mask_toggle: false,
@@ -373,6 +375,11 @@ impl Input {
 
     pub(crate) fn gutter_style(mut self, style: GutterStyle) -> Self {
         self.gutter_style = style;
+        self
+    }
+
+    pub(super) fn placeholder_color(mut self, color: Hsla) -> Self {
+        self.placeholder_color = Some(color);
         self
     }
 
@@ -705,7 +712,10 @@ impl RenderOnce for Input {
         state.set_editor_style(
             gpui_base::input::InputEditorStyle {
                 foreground: cx.theme().foreground,
-                muted_foreground: cx.theme().muted_foreground,
+                muted_foreground: self
+                    .placeholder_color
+                    .filter(|_| state.text(cx).len() == 0)
+                    .unwrap_or(cx.theme().muted_foreground),
                 background: cx.theme().editor_background(),
                 border: cx.theme().border,
                 selection: cx.theme().selection,

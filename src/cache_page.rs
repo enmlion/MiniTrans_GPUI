@@ -250,6 +250,21 @@ fn action(id: &'static str, label: &'static str) -> Button {
         .text_color(gpui::rgb(0x007aff))
 }
 
+fn ai_cache_action(id: &'static str, label: &'static str, busy: bool) -> Button {
+    Button::new(id)
+        .outline()
+        .label(label)
+        .disabled(busy)
+        .when(!busy, |button| {
+            button
+                .bg(gpui::rgb(0xffffff))
+                .border_color(gpui::rgb(0xd1d1d6))
+                .text_color(gpui::rgb(0x1d1d1f))
+                .hover(|style| style.bg(gpui::rgb(0xf5f5f7)))
+                .active(|style| style.bg(gpui::rgb(0xe9e9ee)))
+        })
+}
+
 fn danger(id: &'static str, label: &'static str) -> Button {
     Button::new(id)
         .outline()
@@ -643,11 +658,11 @@ impl MiniTrans {
             .child(description("包含词典讲解、划词翻译与句子工具缓存。导出文件仅含缓存表记录，不包含 API Key、请求地址或本机设置。"))
             .child(row().justify_between()
                 .child(row()
-                    .child(action("cache-export", "导出 JSON").disabled(busy)
+                    .child(ai_cache_action("cache-export", "导出 JSON", busy)
                         .on_click(cx.listener(|this, _, _, cx| this.cache_operation(Operation::Export, cx))))
-                    .child(action("cache-import", "导入并合并").disabled(busy)
+                    .child(ai_cache_action("cache-import", "导入并合并", busy)
                         .on_click(cx.listener(|this, _, _, cx| this.cache_operation(Operation::Import, cx))))
-                    .child(Button::new("cache-refresh").outline().label("刷新统计").disabled(busy)
+                    .child(ai_cache_action("cache-refresh", "刷新统计", busy)
                         .child(if page.refreshing && motion_level != 0 {
                             gpui_component::Icon::new(gpui_kit_assets::IconName::RefreshCw)
                                 .with_animation(
@@ -674,10 +689,13 @@ impl MiniTrans {
         let batch_card = Self::setting_card("", "", div().flex().flex_col().gap_2()
             .child(heading("批量预生成缓存", None, false))
             .child(description("选择 UTF-8、逗号或换行分隔的 .txt 词表，或从只读 ECDICT 载入内置词表（日常常用 / 高考 / 四级 / 六级）。使用当前 AI 服务按通用词典模式生成，并复用统一缓存 key。"))
-            .child(div().flex().items_center().gap_2()
-                    .child(action("cache-text-list", "选择 .txt 词表").h(px(34.)).min_h(px(34.)).disabled(list_busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.cache_operation(Operation::TextList, cx))))
-                    .child(div().flex().items_center().gap_1().child(description("词表")).child(Select::new(&page.preset).w(px(132.)).h(px(34.)).disabled(list_busy)))
+            .child(row()
+                .child(action("cache-text-list", "选择 .txt 词表").h(px(34.)).min_h(px(34.)).disabled(list_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.cache_operation(Operation::TextList, cx))))
+                .child(row()
+                    .child(div().flex().items_center().gap_1()
+                        .child(description("词表"))
+                        .child(Select::new(&page.preset).w(px(132.)).h(px(34.)).disabled(list_busy)))
                     .child(action("cache-load-preset", "载入词表").h(px(34.)).min_h(px(34.)).disabled(list_busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let preset = match this.cache_page.preset.read(cx).selected_value().copied() {
@@ -687,8 +705,10 @@ impl MiniTrans {
                                 _ => "gk",
                             };
                             this.cache_operation(Operation::Preset(preset), cx);
-                        })))
-                    .child(div().flex().items_center().gap_1().child(description("并发")).child(Select::new(&page.concurrency).w(px(68.)).h(px(34.)).disabled(active))))
+                        })))))
+            .child(div().flex().items_center().gap_1()
+                .child(description("并发"))
+                .child(Select::new(&page.concurrency).w(px(68.)).h(px(34.)).disabled(active)))
             .children(page.preview.as_ref().map(|preview| div().flex().flex_col().gap_2().p_3()
                 .rounded_lg().bg(gpui::rgb(0xf6f8fb)).text_sm()
                 .child(div().font_semibold().child(format!("已识别 {} 个词", preview.words.len())))

@@ -217,7 +217,7 @@ mod windows_tray {
     ) -> isize {
         match message {
             SINGLE_INSTANCE_MESSAGE => {
-                if let Some(main_hwnd) = main_hwnd(hwnd) {
+                if let Some(main_hwnd) = main_hwnd() {
                     restore(main_hwnd);
                 }
                 0
@@ -228,7 +228,7 @@ mod windows_tray {
                 }
                 match lparam as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        if let Some(main_hwnd) = main_hwnd(hwnd) {
+                        if let Some(main_hwnd) = main_hwnd() {
                             restore(main_hwnd);
                         }
                     }
@@ -248,8 +248,7 @@ mod windows_tray {
         }
     }
 
-    fn main_hwnd(hwnd: HWND) -> Option<HWND> {
-        let _ = hwnd;
+    pub(crate) fn main_hwnd() -> Option<HWND> {
         MAIN_WINDOW.get().copied().map(|hwnd| hwnd as HWND)
     }
 
@@ -283,12 +282,12 @@ mod windows_tray {
                     selection::set_enabled(enabled);
                 }
                 TRAY_COMMAND_SETTINGS => {
-                    if let Some(main_hwnd) = main_hwnd(hwnd) {
+                    if let Some(main_hwnd) = main_hwnd() {
                         restore(main_hwnd);
                     }
                 }
                 TRAY_COMMAND_QUIT => {
-                    if let Some(main_hwnd) = main_hwnd(hwnd) {
+                    if let Some(main_hwnd) = main_hwnd() {
                         request_quit(main_hwnd);
                     }
                 }
@@ -331,7 +330,9 @@ mod windows_tray {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use windows_tray::{hide, install, is_installed, is_quitting, request_restore};
+pub(crate) use windows_tray::{
+    hide, install, is_installed, is_quitting, main_hwnd, request_quit, request_restore,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn is_quitting() -> bool {
