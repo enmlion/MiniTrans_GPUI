@@ -81,6 +81,10 @@ fn repository() -> Option<&'static str> {
     Some(path)
 }
 
+pub(crate) fn releases_url() -> Option<String> {
+    repository().map(|repo| format!("https://github.com/{repo}/releases"))
+}
+
 pub(crate) fn initial_state() -> UpdateState {
     if repository().is_some() {
         UpdateState::Idle
@@ -147,8 +151,13 @@ pub(crate) struct HistoryLoad {
     pub refresh_failed: bool,
 }
 
+const HISTORY_LIMIT: usize = 10;
+const HISTORY_FORMAT: u8 = 2;
+
 #[derive(Clone, Deserialize, Serialize)]
 struct HistoryCache {
+    #[serde(default)]
+    format: u8,
     repository: String,
     attempted_version: String,
     history: HistoryLoad,
@@ -165,7 +174,7 @@ fn save_history(path: &Path, cache: &HistoryCache) -> io::Result<()> {
 }
 
 // Serialized on background threads so concurrent opens share one attempt.
-pub(crate) fn release_history(retry_missing: bool) -> HistoryLoad {
+pub(crate) fn release_history(force_refresh: bool) -> HistoryLoad {
     static UNSAVED: Mutex<Option<HistoryCache>> = Mutex::new(None);
     let (Some(repo), Ok(current)) = (repository(), Version::parse(CURRENT_VERSION)) else {
         return HistoryLoad {
@@ -177,8 +186,8 @@ pub(crate) fn release_history(retry_missing: bool) -> HistoryLoad {
         .root
         .join("release_history.json");
     let mut unsaved = UNSAVED.lock().unwrap_or_else(|error| error.into_inner());
-    load_history(&path, repo, &current, retry_missing, &mut unsaved, || {
-        fetch_history(repo, &current)
+    load_history(&path, repo, &current, force_refresh, &mut unsaved, || {
+        fetch_history(repo)
     })
 }
 
@@ -186,9 +195,9 @@ fn load_history(
     path: &Path,
     repo: &str,
     current: &Version,
-    retry_missing: bool,
+    force_refresh: bool,
     unsaved: &mut Option<HistoryCache>,
-    fetch: impl FnOnce() -> Result<Vec<NoteLine>, ()>,
+    fetch: impl FnOnce() -> Result<Vec<ReleaseNote>, ()>,
 ) -> HistoryLoad {
     let mut readable = true;
     let cached = unsaved.clone().or_else(|| match fs::read(path) {
@@ -201,78 +210,99 @@ fn load_history(
     let mut cache = cached
         .filter(|entry| entry.repository == repo)
         .unwrap_or_else(|| HistoryCache {
+            format: HISTORY_FORMAT,
             repository: repo.to_owned(),
             attempted_version: String::new(),
             history: HistoryLoad::default(),
         });
-    cache.history.notes.retain(|note| {
-        note.lines.iter().any(|line| match line {
-            NoteLine::Heading(text) | NoteLine::Paragraph(text) | NoteLine::Bullet { text, .. } => {
-                !text.trim().is_empty()
-            }
-        }) && tag_version(&note.version)
-            .is_ok_and(|version| version.pre.is_empty() && !version.cmp_precedence(current).is_gt())
-    });
+    normalize_history(&mut cache.history.notes);
     let installed = current.to_string();
-    let version = format!("v{current}");
-    if cache
-        .history
-        .notes
-        .iter()
-        .any(|note| note.version == version)
-    {
-        cache.history.refresh_failed = false;
+    if !force_refresh && cache.format == HISTORY_FORMAT && cache.attempted_version == installed {
         return cache.history;
     }
-    if !retry_missing && cache.history.refresh_failed && cache.attempted_version == installed {
-        return cache.history;
-    }
+    cache.format = HISTORY_FORMAT;
     cache.attempted_version = installed;
     cache.history.refresh_failed = true;
     // Persist the attempt before going online, even if the process exits mid-request.
-    if !retry_missing {
+    if !force_refresh {
         if !readable || save_history(path, &cache).is_err() {
             return cache.history;
         }
         *unsaved = None;
     }
-    if let Ok(lines) = fetch()
-        && !lines.is_empty()
-    {
-        cache
-            .history
-            .notes
-            .insert(0, ReleaseNote { version, lines });
+    if let Ok(notes) = fetch() {
+        cache.history.notes = notes;
         cache.history.refresh_failed = false;
-    } else if !retry_missing || !readable {
+    } else if !force_refresh || !readable {
         return cache.history;
     }
     *unsaved = save_history(path, &cache).err().map(|_| cache.clone());
     cache.history
 }
 
-fn fetch_history(repo: &str, current: &Version) -> Result<Vec<NoteLine>, ()> {
-    let client = release_client().map_err(|_| ())?;
-    let mut tag = format!("v{current}");
-    let get = |tag: &str| request_release(&client, repo, &format!("/tags/{tag}"));
-    let response = match get(&tag) {
-        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-            tag = current.to_string();
-            get(&tag)
-        }
-        result => result,
-    };
-    let release = response
-        .and_then(Response::json::<Release>)
-        .map_err(|_| ())?;
-    matching_lines(release, &tag, current)
+fn normalize_history(notes: &mut Vec<ReleaseNote>) {
+    let mut entries = notes
+        .drain(..)
+        .filter_map(|mut note| {
+            let version = tag_version(note.version.trim()).ok()?;
+            if !version.pre.is_empty() {
+                return None;
+            }
+            note.version = format!("v{version}");
+            Some((version, note))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| right.cmp_precedence(left));
+    entries.dedup_by(|(left, _), (right, _)| left.cmp_precedence(right).is_eq());
+    notes.extend(
+        entries
+            .into_iter()
+            .take(HISTORY_LIMIT)
+            .map(|(_, note)| note),
+    );
 }
 
-fn matching_lines(release: Release, tag: &str, current: &Version) -> Result<Vec<NoteLine>, ()> {
-    if release.tag_name != tag || release.draft || release.prerelease {
-        return Err(());
+fn fetch_history(repo: &str) -> Result<Vec<ReleaseNote>, ()> {
+    let client = release_client().map_err(|_| ())?;
+    collect_history(|page| {
+        // Link only indicates whether another page exists. Keep requests on this repository.
+        let suffix = format!("?per_page={HISTORY_LIMIT}&page={page}");
+        let response = request_release(&client, repo, &suffix).map_err(|_| ())?;
+        let has_next = response
+            .headers()
+            .get_all(reqwest::header::LINK)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|links| links.contains("rel=\"next\""));
+        Ok((response.json().map_err(|_| ())?, has_next))
+    })
+}
+
+fn collect_history(
+    mut fetch_page: impl FnMut(usize) -> Result<(Vec<Release>, bool), ()>,
+) -> Result<Vec<ReleaseNote>, ()> {
+    let mut notes = Vec::new();
+    let mut page = 1;
+    loop {
+        let (releases, has_next) = fetch_page(page)?;
+        for release in releases {
+            if release.draft || release.prerelease {
+                continue;
+            }
+            let Ok(version) = tag_version(release.tag_name.trim()) else {
+                continue;
+            };
+            notes.push(ReleaseNote {
+                version: release.tag_name,
+                lines: note_lines(release.body.as_deref().unwrap_or_default(), &version),
+            });
+        }
+        normalize_history(&mut notes);
+        if !has_next || notes.len() == HISTORY_LIMIT {
+            return Ok(notes);
+        }
+        page += 1;
     }
-    Ok(note_lines(&release.body.ok_or(())?, current))
 }
 
 fn note_lines(body: &str, version: &Version) -> Vec<NoteLine> {
@@ -335,93 +365,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requires_exact_published_tag() {
-        let current = Version::new(1, 2, 0);
+    fn pages_until_ten_unique_stable_versions_and_keeps_empty_bodies() {
         let release = |tag: &str| Release {
             tag_name: tag.into(),
-            body: Some("正文".into()),
+            body: None,
             html_url: String::new(),
             draft: false,
             prerelease: false,
         };
-        for tag in ["v1.2.0", "1.2.0"] {
-            assert!(matching_lines(release(tag), tag, &current).is_ok());
-        }
-        let tag = "v1.2.0";
-        for invalid in [
-            release("1.2.0"),
-            release("v1.1.0"),
-            release("v1.3.0"),
-            Release {
-                draft: true,
-                ..release(tag)
-            },
-            Release {
-                prerelease: true,
-                ..release(tag)
-            },
-        ] {
-            assert!(matching_lines(invalid, tag, &current).is_err());
-        }
+        let notes = collect_history(|page| match page {
+            1 => Ok((
+                vec![
+                    release("1.2.0"),
+                    release("v1.2.0"),
+                    release("v1.10.0"),
+                    release("v2.0.0-beta"),
+                    release("invalid"),
+                    Release {
+                        draft: true,
+                        ..release("3.0.0")
+                    },
+                    Release {
+                        prerelease: true,
+                        ..release("4.0.0")
+                    },
+                    release("v1.8.0"),
+                    release("v1.7.0"),
+                    release("1.6.0"),
+                ],
+                true,
+            )),
+            2 => Ok((
+                ["1.9.0", "1.5.0", "1.4.0", "1.3.0", "1.1.0", "1.0.0"]
+                    .into_iter()
+                    .map(release)
+                    .collect(),
+                true,
+            )),
+            _ => panic!("unnecessary request"),
+        })
+        .unwrap();
+        let versions: Vec<_> = notes.iter().map(|note| note.version.as_str()).collect();
+        assert_eq!(
+            versions,
+            [
+                "v1.10.0", "v1.9.0", "v1.8.0", "v1.7.0", "v1.6.0", "v1.5.0", "v1.4.0", "v1.3.0",
+                "v1.2.0", "v1.1.0"
+            ]
+        );
+        assert!(notes[0].lines.is_empty());
     }
 
-    fn sample(text: &str) -> Vec<NoteLine> {
-        vec![NoteLine::Paragraph(text.into())]
+    fn sample(version: &str) -> Vec<ReleaseNote> {
+        vec![ReleaseNote {
+            version: version.into(),
+            lines: vec![NoteLine::Paragraph("正文".into())],
+        }]
     }
 
     #[test]
-    fn matching_notes_skip_fetch_even_for_manual_checks_after_restart() {
+    fn migrates_single_tag_cache_once_and_manual_refresh_replaces_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
         let current = Version::new(1, 2, 0);
-        let load = |force, fetch: fn() -> Result<Vec<NoteLine>, ()>| {
+        let load = |force, fetch: fn() -> Result<Vec<ReleaseNote>, ()>| {
             load_history(&path, "owner/repo", &current, force, &mut None, fetch)
         };
-        fs::write(&path, b"{").unwrap();
-        assert!(!load(false, || Ok(sample("original"))).refresh_failed);
-        let cached = load(false, || panic!("unexpected automatic request"));
-        assert_eq!(cached.notes[0].lines, sample("original"));
-        let manual = load(true, || panic!("already cached"));
-        assert_eq!(manual.notes, cached.notes);
-        let mut cache: HistoryCache = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        cache.history.notes[0].version = "v1.1.0".into();
-        save_history(&path, &cache).unwrap();
-        let repaired = load(false, || Ok(sample("installed")));
-        assert_eq!(repaired.notes[0].lines, sample("installed"));
+        let legacy = serde_json::json!({
+            "repository": "owner/repo", "attempted_version": "1.2.0",
+            "history": {"notes": sample("v1.2.0"), "refresh_failed": false}
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+        let failed = load(false, || Err(()));
+        assert!(failed.refresh_failed);
+        assert_eq!(failed.notes, sample("v1.2.0"));
+        assert!(load(false, || panic!("repeated migration")).refresh_failed);
+        let refreshed = load(true, || Ok(sample("v2.0.0")));
+        assert!(!refreshed.refresh_failed);
+        assert_eq!(refreshed.notes, sample("v2.0.0"));
+        assert_eq!(
+            load(false, || panic!("automatic retry")).notes,
+            refreshed.notes
+        );
+        assert_eq!(load(true, || Ok(sample("v3.0.0"))).notes, sample("v3.0.0"));
+        assert_eq!(load(true, || Err(())).notes, sample("v3.0.0"));
         let other = load_history(&path, "other/repo", &current, false, &mut None, || Err(()));
         assert!(other.notes.is_empty());
     }
 
     #[test]
-    fn upgrade_records_failed_attempt_and_keeps_local_history() {
+    fn version_changes_refresh_once_and_downgrade_retains_newer_notes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
-        let load = |minor, force, fetch: fn() -> Result<Vec<NoteLine>, ()>| {
+        let load = |minor, fetch: fn() -> Result<Vec<ReleaseNote>, ()>| {
             load_history(
                 &path,
                 "owner/repo",
                 &Version::new(1, minor, 0),
-                force,
+                false,
                 &mut None,
                 fetch,
             )
         };
-        load(1, false, || Ok(sample("old")));
-        let failed = load(2, false, || Err(()));
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(load(1, || Ok(sample("v1.1.0"))).notes, sample("v1.1.0"));
+        assert_eq!(load(2, || Ok(sample("v1.2.0"))).notes, sample("v1.2.0"));
+        let failed = load(1, || Err(()));
         assert!(failed.refresh_failed);
-        assert_eq!(failed.notes[0].version, "v1.1.0");
-        let cached = load(2, false, || panic!("unexpected retry after restart"));
+        assert_eq!(failed.notes, sample("v1.2.0"));
+        let cached = load(1, || panic!("unexpected retry after restart"));
         assert!(cached.refresh_failed);
         assert_eq!(cached.notes, failed.notes);
-        assert_eq!(load(2, true, || Ok(vec![])).notes, failed.notes);
-        assert_eq!(load(2, true, || Err(())).notes, failed.notes);
-        let refreshed = load(2, true, || Ok(sample("new")));
-        assert_eq!(refreshed.notes[0].version, "v1.2.0");
-        assert_eq!(refreshed.notes[1].version, "v1.1.0");
-        assert_eq!(
-            load(1, false, || panic!("old version already cached")).notes,
-            failed.notes
-        );
     }
 
     #[test]
@@ -430,15 +484,15 @@ mod tests {
         let path = dir.path();
         let current = Version::new(1, 2, 0);
         let mut unsaved = None;
-        let mut load = |force, fetch: fn() -> Result<Vec<NoteLine>, ()>| {
+        let mut load = |force, fetch: fn() -> Result<Vec<ReleaseNote>, ()>| {
             load_history(path, "owner/repo", &current, force, &mut unsaved, fetch)
         };
         assert!(load(false, || panic!("cannot persist attempt")).refresh_failed);
-        load(true, || Ok(sample("new")));
+        load(true, || Ok(sample("v2.0.0")));
         for _ in 0..2 {
             assert_eq!(
-                load(false, || panic!("unexpected retry")).notes[0].lines,
-                sample("new")
+                load(false, || panic!("unexpected retry")).notes,
+                sample("v2.0.0")
             );
         }
     }

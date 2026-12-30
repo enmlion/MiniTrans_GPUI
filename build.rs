@@ -32,8 +32,8 @@ fn main() {
 1 ICON "{icon_path}"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,3,0,0
- PRODUCTVERSION 1,3,0,0
+ FILEVERSION 1,3,1,0
+ PRODUCTVERSION 1,3,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -46,11 +46,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MiniTrans\0"
             VALUE "FileDescription", "MiniTrans\0"
-            VALUE "FileVersion", "1.3.0\0"
+            VALUE "FileVersion", "1.3.1\0"
             VALUE "InternalName", "minitrans-gpui\0"
             VALUE "OriginalFilename", "minitrans-gpui.exe\0"
             VALUE "ProductName", "MiniTrans\0"
-            VALUE "ProductVersion", "1.3.0\0"
+            VALUE "ProductVersion", "1.3.1\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -87,11 +87,11 @@ impl MiniTrans {
         }
     }
 
-    fn load_release_history(&mut self, retry_missing: bool, cx: &mut Context<Self>) {
+    fn load_release_history(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
         self.release_history.status = HistoryStatus::Loading;
         let task = cx
             .background_executor()
-            .spawn(async move { update_check::release_history(retry_missing) });
+            .spawn(async move { update_check::release_history(force_refresh) });
         cx.spawn(async move |entity, cx| {
             let result = task.await;
             let _ = entity.update(cx, |this, cx| {
@@ -101,18 +101,8 @@ impl MiniTrans {
                 } else {
                     HistoryStatus::Ready
                 };
-                let only_placeholder = history.notes.iter().all(|note| note.lines.is_empty());
-                if !result.refresh_failed || only_placeholder {
+                if !result.refresh_failed || history.notes.is_empty() {
                     history.notes = result.notes;
-                    if !history.notes.iter().any(|note| note.version == VERSION) {
-                        history.notes.insert(
-                            0,
-                            ReleaseNote {
-                                version: VERSION.to_owned(),
-                                lines: Vec::new(),
-                            },
-                        );
-                    }
                 }
                 cx.notify();
             });
@@ -134,14 +124,7 @@ impl MiniTrans {
         }
         self.update_state = UpdateState::Checking;
         self.install_state = InstallState::Idle;
-        let has_current_notes = self
-            .release_history
-            .notes
-            .iter()
-            .any(|note| note.version == VERSION && !note.lines.is_empty());
-        if !has_current_notes {
-            self.load_release_history(true, cx);
-        }
+        self.load_release_history(true, cx);
         cx.notify();
 
         let task = cx
@@ -382,10 +365,15 @@ impl MiniTrans {
             HistoryStatus::Failed => history.child(status.child(
                 if matches!(self.update_state, UpdateState::Unconfigured) {
                     "暂时无法刷新发布说明。"
+                } else if !self.release_history.notes.is_empty() {
+                    "刷新失败，正在显示本地缓存。请点击「检查更新」重试。"
                 } else {
                     "暂时无法刷新发布说明，请点击「检查更新」重试。"
                 },
             )),
+            HistoryStatus::Ready if self.release_history.notes.is_empty() => {
+                history.child(status.child("暂无正式发布的版本。"))
+            }
             HistoryStatus::Idle | HistoryStatus::Ready => history,
         };
         for note in &self.release_history.notes {
@@ -393,7 +381,20 @@ impl MiniTrans {
                 .child(Self::settings_separator())
                 .child(self.release_row(note, cx));
         }
-        history
+        history.when_some(update_check::releases_url(), |history, url| {
+            history.child(
+                div().flex().pt_1().child(
+                    div()
+                        .id("about-all-releases")
+                        .text_xs()
+                        .text_color(rgb(0x9ca3af))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(0x007aff)))
+                        .child("在 GitHub 上查看全部历史版本 ↗")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+            )
+        })
     }
 
     pub(super) fn render_about(&self, cx: &Context<Self>) -> impl IntoElement + use<> {

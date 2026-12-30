@@ -1,5 +1,5 @@
 #define AppName "MiniTrans"
-#define AppVersion "1.3.0"
+#define AppVersion "1.3.1"
 #define AppExeName "minitrans-gpui.exe"
 #define ProjectRoot AddBackslash(SourcePath) + ".."
 
