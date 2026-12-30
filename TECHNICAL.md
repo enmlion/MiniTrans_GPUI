@@ -4,7 +4,7 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.0.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。Windows 的 `build.rs` 将应用图标和版本资源嵌入 release 可执行文件。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.1.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。Windows 的 `build.rs` 将应用图标和版本资源嵌入 release 可执行文件。
 
 主要依赖分层如下：
 
@@ -28,13 +28,13 @@ cargo run
 
 `cargo check` 检查编译，`cargo run` 构建并运行 GUI。
 
-Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.0.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
+Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.1.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
 `src/main.rs` 是模块根和主界面实现位置。它初始化 GPUI 与组件主题，构造 `MiniTrans` 根视图及其应用状态，并创建标题为 MiniTrans、初始尺寸为 920×680 的窗口。主页面、设置页面、查询状态、请求状态、结果状态和多个设置草稿都由这个根视图协调。
 
-Windows 启动流程会先协调单实例。`src/single_instance.rs` 使用 Windows 平台机制判断实例，并将后续恢复请求传递给已有应用。应用初始化托盘后，托盘流程由 `src/tray.rs` 管理。托盘左键恢复主窗口，右键菜单提供划词开关、窗口恢复/设置和退出等操作。
+`main` 先安装 Rust panic hook，再协调 Windows 单实例。`src/single_instance.rs` 使用 Windows 平台机制判断实例，并将后续恢复请求传递给已有应用。应用初始化托盘后，托盘流程由 `src/tray.rs` 管理。托盘左键恢复主窗口，右键菜单提供划词开关、窗口恢复/设置和退出等操作。
 
 主窗口的关闭处理会检查托盘是否可用以及应用是否处于显式退出流程。托盘可用且应用没有退出时，关闭操作隐藏窗口。托盘不可用或应用明确退出时，关闭流程允许结束应用。
 
@@ -222,8 +222,8 @@ TTS 主要边界如下：
 | `src/tts.rs` | TTS 配置校验、HTTP/WebSocket 合成、音频缓存 |
 | `src/speech_playback.rs` | MP3 播放和 Windows 系统语音 |
 | `src/selection.rs` | 选中文本处理入口 |
-| `src/selection_windows.rs` | Windows 选区事件、覆盖层和窗口消息 |
-| `src/selection_translation.rs` | 划词翻译窗口流程 |
+| `src/selection_windows.rs` | 划词工具条与翻译弹窗、窗口消息和译文渲染 |
+| `src/selection_translation.rs` | 划词翻译查询、目标语言提示词和缓存读取 |
 | `src/tray.rs` | Windows 托盘与菜单生命周期 |
 | `src/single_instance.rs` | Windows 单实例和恢复请求 |
 | `src/main_window_icon.rs` | Windows 主窗口图标 |
@@ -239,6 +239,12 @@ TTS 主要边界如下：
 - 修改网络解析时，检查 SSE 内容类型、事件大小、累计文本大小、超时、provider error 和取消语义。
 - 修改 TTS 时，分别覆盖 HTTP 与 WebSocket 路径、MP3 framing、缓存大小、loopback HTTP 例外和取消逻辑。
 - 修改平台模块时，验证 `cfg(windows)` 边界以及非 Windows 回退实现。
+
+### Windows 划词弹窗闪退
+
+Release 构建的 Rust panic 日志追加写入 `%LOCALAPPDATA%\MiniTrans_GPUI\crash.log`，记录 Unix 时间戳、源码位置和强制回溯。日志保留静态字符串 payload，遮蔽动态字符串和自定义 payload。原生访问违规或直接终止可能没有这份日志。
+
+若堆栈指向 GPUI 0.3.0 的 `direct_write.rs:633`，检查弹窗传给 `StyledText` 的高亮区间。DirectWrite 按 `FontRun.len` 累计 UTF-8 字节偏移，重叠区间会导致 GPUI 重复计数。`selection_windows.rs` 的 `normalize_translation_highlights` 会在交给 GPUI 前验证字符边界并拆分重叠区间，确保区间有序且互不重叠。修改核心词义、Markdown 或例句高亮时，应保持这个约束。
 
 ### 推荐排查顺序
 

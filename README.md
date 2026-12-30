@@ -68,7 +68,7 @@ cargo build --release --manifest-path .\Cargo.toml --target-dir .\target
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" .\installer\minitrans.iss
 ```
 
-脚本将生成 `dist\MiniTrans-Setup-1.0.0.exe`，安装主程序和图标。`dist/` 被 Git 忽略，安装包需要单独上传到 Release。
+脚本将生成 `dist\MiniTrans-Setup-1.1.0.exe`，安装主程序和图标。`dist/` 被 Git 忽略，安装包需要单独上传到 Release。
 
 ## 界面操作
 
