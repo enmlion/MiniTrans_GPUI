@@ -4,6 +4,12 @@ MiniTrans_GPUI 是一款使用 Rust 和 GPUI 构建的桌面词典与翻译应�
 
 Windows 版本还包含选中文本工具栏、独立翻译窗口、系统托盘、单实例协调和系统语音播放等桌面集成。应用的界面和业务状态主要由 `src/main.rs` 组织，其余模块负责词典、网络、语音、缓存和平台功能。
 
+## v1.1.1 更新
+
+- 翻译弹窗可完整显示和复制含词性标记或音标的句子。词条原文较长时可单独滚动，操作按钮始终可见。跨行拖选时，选中的文字会连续高亮。
+- 流式译文仍在更新时，再次点击朗读按钮即可停止播放。主窗口和弹窗都用蓝色标示朗读状态。
+- 中文查词时，缓存按完整英文词头匹配，支持超过 24 个字符的词头，避免将 `can` 误匹配到 `canister`。即使系统凭据读取失败，仍可查看已缓存的讲解。
+
 ## 功能
 
 ### 词典与翻译
@@ -50,7 +56,11 @@ Windows 版本还包含选中文本工具栏、独立翻译窗口、系统托盘
 
 ## 构建与运行
 
-先安装支持 Rust 2024 edition 的 Rust 工具链，并准备 GPUI 当前平台所需的原生构建环境。然后在仓库根目录运行：
+先安装支持 Rust 2024 edition 的 Rust 工具链，并准备 GPUI 当前平台所需的原生构建环境。
+
+Windows 构建还需要 MinGW-w64 工具链中 GNU Binutils 提供的 `windres.exe` 来编译图标和版本资源。将其所在目录加入 `PATH`，或在当前 PowerShell 会话中设置 `$env:WINDRES = 'C:\msys64\mingw64\bin\windres.exe'`（请替换为实际完整路径）。
+
+在仓库根目录运行以下命令。
 
 ```powershell
 cargo check
@@ -68,7 +78,7 @@ cargo build --release --manifest-path .\Cargo.toml --target-dir .\target
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" .\installer\minitrans.iss
 ```
 
-脚本将生成 `dist\MiniTrans-Setup-1.1.0.exe`，安装主程序和图标。`dist/` 被 Git 忽略，安装包需要单独上传到 Release。
+脚本将生成 `dist\MiniTrans-Setup-1.1.1.exe`，安装主程序和图标。`dist/` 被 Git 忽略，安装包需要单独上传到 Release。
 
 ## 界面操作
 

@@ -465,6 +465,7 @@ mod windows {
         manual_language: bool,
         appearance: AppearancePreferences,
         selected: Option<Selection>,
+        sentence_selection: bool,
         visible: Rc<Cell<bool>>,
         pinned: bool,
         generation: u64,
@@ -551,6 +552,7 @@ mod windows {
                 manual_language: false,
                 appearance: AppearancePreferences::default(),
                 selected: None,
+                sentence_selection: false,
                 visible: Rc::new(Cell::new(false)),
                 pinned: false,
                 generation: 0,
@@ -583,6 +585,7 @@ mod windows {
             }
             let anchor = selected.anchor;
             self.source_scroll.set_offset(point(px(0.), px(0.)));
+            self.sentence_selection = is_popup_sentence(&selected.text);
             self.selected = Some(selected);
             self.visible.set(true);
             self.start_translation(false, window, cx);
@@ -616,7 +619,7 @@ mod windows {
             self.selected = None;
             self.result_selection = TranslationSelection::default();
             self.main_view
-                .update(cx, |view, _| view.stop_selection_speech());
+                .update(cx, |view, cx| view.stop_selection_speech(cx));
             let visible = self.visible.clone();
             with_native_window(window, cx, move |hwnd| {
                 if !visible.get() {
@@ -643,7 +646,7 @@ mod windows {
             let text = selection.text.clone();
             self.cancel_request();
             self.main_view
-                .update(cx, |view, _| view.stop_selection_speech());
+                .update(cx, |view, cx| view.stop_selection_speech(cx));
             let cancelled = Arc::new(AtomicBool::new(false));
             self.request = Some(cancelled.clone());
             self.generation = self.generation.wrapping_add(1);
@@ -756,17 +759,15 @@ mod windows {
         }
 
         fn update_result_text(&mut self) {
-            let source = self
-                .selected
-                .as_ref()
-                .map(|selection| selection.text.as_str())
-                .unwrap_or_default();
-            let sentence = is_popup_sentence(source);
-            let text = TranslationText::from_markdown(
-                &self.translation,
-                !sentence && contains_han(source),
-                !sentence && !contains_han(source),
-            );
+            let text = if self.sentence_selection {
+                TranslationText::from_sentence(&self.translation)
+            } else {
+                let chinese_word = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selection| contains_han(&selection.text));
+                TranslationText::from_word_markdown(&self.translation, chinese_word)
+            };
             let end = self.result_selection.range().end;
             if text.plain.get(..end) != self.result_text.plain.get(..end) {
                 self.result_selection = TranslationSelection::default();
@@ -813,7 +814,6 @@ mod windows {
         fn render_result(
             &self,
             line_height: Pixels,
-            sentence_selection: bool,
             cx: &mut Context<Self>,
         ) -> gpui::AnyElement {
             let selection = self.result_selection.range();
@@ -828,7 +828,7 @@ mod windows {
                 .on_key_down(cx.listener(Self::result_shortcuts));
             let mut layouts = Vec::with_capacity(self.result_text.lines.len());
             for line in &self.result_text.lines {
-                let (element, layout) = line.render(line_height, &selection, sentence_selection);
+                let (element, layout) = line.render(line_height, &selection, self.sentence_selection);
                 content = content.child(element);
                 layouts.push(layout);
             }
@@ -923,7 +923,7 @@ mod windows {
                 .as_ref()
                 .map(|item| item.text.clone())
                 .unwrap_or_default();
-            let sentence_selection = is_popup_sentence(&source);
+            let sentence_selection = self.sentence_selection;
             let chinese_word = !sentence_selection && contains_han(&source);
             let speech_active = self.main_view.read(cx).selection_speech_active(&source);
             let busy = self.request.is_some();
@@ -935,7 +935,7 @@ mod windows {
                     "selection-loading".into(),
                 )
             } else {
-                self.render_result(line_height, sentence_selection, cx)
+                self.render_result(line_height, cx)
             };
 
             let measured_height = self.measured_height.clone();
@@ -1024,16 +1024,14 @@ mod windows {
                 .py(px(if sentence_selection { 8. } else { 5. }))
                 .id("selection-source-scroll")
                 .track_scroll(&self.source_scroll)
+                .max_h(px(88.))
+                .overflow_y_scroll()
                 .when(sentence_selection, |row| {
-                    row.mx(px(12.))
-                        .rounded(px(10.))
-                        .bg(rgb(0xf5f5f7))
-                        .max_h(px(88.))
-                        .overflow_y_scroll()
-                        .flex_shrink_0()
+                    row.mx(px(12.)).rounded(px(10.)).bg(rgb(0xf5f5f7))
                 })
                 .child(
                     div()
+                        .flex_none()
                         .text_size(px(if sentence_selection || chinese_word {
                             12.
                         } else {
@@ -1054,6 +1052,7 @@ mod windows {
                     row.when_some(self.result_text.part_of_speech.clone(), |row, pos| {
                         row.child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -1085,6 +1084,7 @@ mod windows {
                         row.when_some(self.result_text.phonetic.clone(), |row, phonetic| {
                             row.child(
                                 div()
+                                    .flex_none()
                                     .text_size(px(11.))
                                     .text_color(rgb(0x86868b))
                                     .child(phonetic),
@@ -1175,7 +1175,7 @@ mod windows {
             let result_row = div()
                 .relative()
                 .flex_1()
-                .min_h(px(120.))
+                .min_h(px(0.))
                 .w_full()
                 .child(scroll)
                 .child(Scrollbar::vertical(&self.scroll));
@@ -1271,6 +1271,7 @@ mod windows {
             .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
     }
 
+    // Keep the display mode aligned with selection_translation::is_sentence_selection.
     fn is_popup_sentence(source: &str) -> bool {
         let han_count = source
             .chars()
@@ -1281,17 +1282,23 @@ mod windows {
         {
             return true;
         }
-        if source.contains(['.', '!', '?', '。', '！', '？', '；']) {
-            return source
+        if source.contains(['.', '!', '?', '。', '！', '？', '；'])
+            && source
                 .split(|ch: char| !ch.is_alphanumeric())
                 .filter(|word| !word.is_empty())
                 .take(2)
                 .count()
-                == 2;
+                == 2
+        {
+            return true;
         }
-        let normalized = source.to_lowercase();
+        let normalized = source
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if matches!(
-            normalized.trim(),
+            normalized.as_str(),
             "a lot of"
                 | "as well as"
                 | "according to"
@@ -1306,12 +1313,20 @@ mod windows {
         ) {
             return false;
         }
-        source
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .take(4)
-            .count()
-            >= 4
+        let mut words = 0;
+        let mut previous_letter = false;
+        let mut chars = normalized.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch.is_ascii_lowercase() {
+                words += usize::from(!previous_letter);
+                previous_letter = true;
+            } else {
+                previous_letter = previous_letter
+                    && matches!(ch, '\'' | '’' | '-')
+                    && chars.peek().is_some_and(char::is_ascii_lowercase);
+            }
+        }
+        words >= 3
     }
 
     fn nonempty_text(line: &str) -> Option<String> {
@@ -1408,15 +1423,34 @@ mod windows {
     }
 
     impl TranslationText {
-        fn from_markdown(markdown: &str, chinese_word: bool, english_word: bool) -> Self {
+        fn from_sentence(text: &str) -> Self {
+            let mut result = Self {
+                plain: text.to_owned(),
+                ..Self::default()
+            };
+            let mut start = 0;
+            for line in text.split('\n') {
+                // Keep original byte offsets for selection even across CRLF and blank lines.
+                let body = line.strip_suffix('\r').unwrap_or(line);
+                result.lines.push(TranslationLine {
+                    start,
+                    text_start: start,
+                    text: body.to_owned().into(),
+                    emphasis: Vec::new(),
+                    marked_ranges: Vec::new(),
+                    kind: TranslationLineKind::Body,
+                    headword: false,
+                });
+                start += line.len() + 1;
+            }
+            result
+        }
+
+        fn from_word_markdown(markdown: &str, chinese_word: bool) -> Self {
             let mut result = Self::default();
             for source_line in markdown.lines() {
-                let mut line = TranslationLine::from_markdown(
-                    source_line,
-                    result.plain.len(),
-                    chinese_word,
-                    english_word,
-                );
+                let mut line =
+                    TranslationLine::from_markdown(source_line, result.plain.len(), chinese_word);
                 match line.kind {
                     TranslationLineKind::PartOfSpeech => {
                         result.part_of_speech = nonempty_text(&line.text);
@@ -1631,8 +1665,29 @@ mod windows {
 
     #[cfg(test)]
     #[test]
+    fn sentence_preserves_dictionary_labels_and_selection_offsets() {
+        assert!(is_popup_sentence("I love you"));
+        assert!(!is_popup_sentence("look  forward to"));
+        let text = "词性：名词。\r\n\r\n  1. 音标：示例\n**例句**：中文";
+        let sentence = TranslationText::from_sentence(text);
+        assert_eq!(sentence.plain, text);
+        assert_eq!(sentence.lines.len(), 4);
+        for (line, expected) in sentence.lines.iter().zip(text.lines()) {
+            assert_eq!(&line.text[..], expected);
+            let range = line.text_start..line.text_start + line.text.len();
+            assert_eq!(&text[range], expected);
+        }
+
+        let word = TranslationText::from_word_markdown("词性：n.\n音标：/test/\n释义：测试", false);
+        assert_eq!(word.part_of_speech.as_deref(), Some("n."));
+        assert_eq!(word.phonetic.as_deref(), Some("/test/"));
+        assert_eq!(word.plain, "测试");
+    }
+
+    #[cfg(test)]
+    #[test]
     fn translation_highlights_keep_utf8_run_boundaries_when_styles_overlap() {
-        let line = TranslationLine::from_markdown("**“是否”a** 中文尾", 0, false, true);
+        let line = TranslationLine::from_markdown("**“是否”a** 中文尾", 0, false);
         let mut run_end = 0;
         let mut highlighted_text = Vec::new();
         for (range, style) in &line.emphasis {
@@ -1653,7 +1708,7 @@ mod windows {
     }
 
     impl TranslationLine {
-        fn from_markdown(line: &str, start: usize, chinese_word: bool, english_word: bool) -> Self {
+        fn from_markdown(line: &str, start: usize, chinese_word: bool) -> Self {
             let raw_trimmed = line.trim_start();
             let is_section = raw_trimmed.starts_with("### ") || raw_trimmed.starts_with("## ");
             let trimmed = raw_trimmed
@@ -1694,7 +1749,7 @@ mod windows {
             let headword = chinese_word
                 && kind == TranslationLineKind::Body
                 && is_word_headword(inline.text.trim());
-            if english_word && kind == TranslationLineKind::Body {
+            if !chinese_word && kind == TranslationLineKind::Body {
                 highlight_core_meaning(&mut inline);
             }
             if kind == TranslationLineKind::Example {
@@ -1765,7 +1820,6 @@ mod windows {
             let text_layout = text.layout().clone();
             let highlight = translation_background(
                 &text_layout,
-                line_height,
                 self.marked_ranges.clone(),
                 shift_selection(selection, self.text_start, self.text.len()),
             );
@@ -1898,7 +1952,7 @@ mod windows {
             index
         };
         let character = text.get(index..)?.chars().next()?;
-        if character == '\n' {
+        if matches!(character, '\r' | '\n') {
             return None;
         }
         let end = index + character.len_utf8();
@@ -1925,7 +1979,6 @@ mod windows {
 
     fn translation_background(
         layout: &TextLayout,
-        line_height: Pixels,
         marked: Vec<Range<usize>>,
         selected: Range<usize>,
     ) -> Option<gpui::AnyElement> {
@@ -1939,6 +1992,7 @@ mod windows {
                 move |_, _, window, _| {
                     if let Some(line) = layout.line_layouts().first() {
                         let bounds = layout.bounds();
+                        let line_height = layout.line_height();
                         paint_translation_ranges(
                             window,
                             bounds,

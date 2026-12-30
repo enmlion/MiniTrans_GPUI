@@ -222,25 +222,24 @@ fn core_heading_state(line: &str) -> Option<bool> {
 }
 
 fn cached_chinese_explanation_matches_headword(markdown: &str, english_headword: &str) -> bool {
-    if english_headword.trim().is_empty() {
+    let expected = english_headword.trim();
+    if expected.is_empty() {
         return true;
     }
-    let expected = english_headword.trim().to_ascii_lowercase();
     let mut in_core_section = false;
     for line in markdown.lines() {
         if let Some(is_core_heading) = core_heading_state(line) {
             in_core_section = is_core_heading;
+            continue;
         }
         if !in_core_section {
             continue;
         }
-        let parsed = parse_inline_markdown(line, true);
-        if parsed.core_ranges.iter().any(|range| {
-            parsed.text[range.clone()]
-                .to_ascii_lowercase()
-                .contains(&expected)
-        }) {
-            return true;
+        // Match the explicit headword before the UI shortens or infers highlights.
+        let mut parsed = ParsedInlineMarkdown::default();
+        parse_inline_markdown_into(line, InlineMarkdownStyle::default(), true, &mut parsed);
+        if let Some(range) = parsed.core_ranges.first() {
+            return parsed.text[range.clone()].trim().eq_ignore_ascii_case(expected);
         }
     }
     false
@@ -1439,6 +1438,14 @@ mod inline_markdown_tests {
         assert!(!cached_chinese_explanation_matches_headword(
             stale, "running"
         ));
+        assert!(!cached_chinese_explanation_matches_headword(
+            "### 核心画面 / 一句话释义\n==canister== 指罐子。",
+            "can"
+        ));
+        assert!(cached_chinese_explanation_matches_headword(
+            "### 核心画面 / 一句话释义\n**==Natural language processing==** 指自然语言处理。",
+            "natural language processing"
+        ));
     }
 
     #[test]
@@ -2326,7 +2333,7 @@ struct MiniTrans {
     tts_accent: gpui::Entity<ChoiceState>,
     tts_auto_pronounce: bool,
     saved_reading: settings_store::GeneralPreferences,
-    speech: Option<(SpeechSource, String, Arc<AtomicBool>)>,
+    speech: Option<ActiveSpeech>,
     speech_message: String,
     auto_speech_generation: Option<u64>,
     hover_speech: Option<gpui::Task<()>>,
@@ -2468,6 +2475,12 @@ enum SpeechSource {
     Preview,
     Dictionary,
     Selection,
+}
+
+struct ActiveSpeech {
+    source: SpeechSource,
+    key: speech_playback::PlaybackKey,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Drop for MiniTrans {
@@ -2701,16 +2714,13 @@ impl MiniTrans {
     }
 
     pub(crate) fn selection_speech_active(&self, text: &str) -> bool {
-        let requested_key = text.trim();
-        !requested_key.is_empty()
-            && self.speech.as_ref().is_some_and(|(source, active_key, _)| {
-                *source == SpeechSource::Selection && active_key == requested_key
-            })
+        self.speech_active(text, SpeechSource::Selection)
     }
 
-    pub(crate) fn stop_selection_speech(&mut self) {
-        if matches!(self.speech, Some((SpeechSource::Selection, _, _))) {
+    pub(crate) fn stop_selection_speech(&mut self, cx: &mut Context<Self>) {
+        if self.speech.as_ref().is_some_and(|active| active.source == SpeechSource::Selection) {
             self.stop_speech();
+            cx.notify();
         }
     }
 
@@ -2724,35 +2734,37 @@ impl MiniTrans {
     fn stop_speech(&mut self) {
         self.hover_speech = None;
         self.auto_speech_generation = None;
-        if let Some((_, _, cancelled)) = self.speech.take() {
-            cancelled.store(true, Ordering::Release);
+        if let Some(active) = self.speech.take() {
+            active.cancelled.store(true, Ordering::Release);
         }
         self.speech_message.clear();
     }
 
+    fn speech_sentence_generation(&self, source: SpeechSource) -> Option<u64> {
+        (source == SpeechSource::Dictionary && self.sentence_mode).then_some(self.ai_generation)
+    }
+
+    fn speech_active(&self, text: &str, source: SpeechSource) -> bool {
+        speech_playback::toggle_playback(
+            self.speech.as_ref().map(|active| &active.key),
+            text,
+            self.speech_sentence_generation(source),
+        ) == speech_playback::TogglePlayback::Stopped
+    }
+
     fn toggle_speech(&mut self, text: String, source: SpeechSource, cx: &mut Context<Self>) {
-        let request_key = text.trim();
-        if request_key.is_empty() {
+        if self.speech_active(&text, source) {
+            self.stop_speech();
+            cx.notify();
             return;
         }
-        let active_key = self
-            .speech
-            .as_ref()
-            .map(|(_, active_key, _)| active_key.as_str());
-        match speech_playback::toggle_playback(active_key, request_key) {
-            speech_playback::TogglePlayback::Stopped => {
-                self.stop_speech();
-                cx.notify();
-            }
-            speech_playback::TogglePlayback::Started => self.play_speech(text, source, cx),
-        }
+        self.play_speech(text, source, cx);
     }
 
     fn play_speech(&mut self, text: String, source: SpeechSource, cx: &mut Context<Self>) {
         if text.trim().is_empty() {
             return;
         }
-        let request_key = text.trim().to_owned();
         self.stop_speech();
         let preview = source == SpeechSource::Preview;
         let preferences = if preview {
@@ -2780,7 +2792,14 @@ impl MiniTrans {
             preferences.tts_voice_us
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.speech = Some((source, request_key, cancelled.clone()));
+        self.speech = Some(ActiveSpeech {
+            source,
+            key: speech_playback::PlaybackKey {
+                text: text.trim().to_owned(),
+                sentence_generation: self.speech_sentence_generation(source),
+            },
+            cancelled: cancelled.clone(),
+        });
         if preview {
             self.speech_message = "正在朗读…".into();
         }
@@ -2818,7 +2837,7 @@ impl MiniTrans {
                 if this
                     .speech
                     .as_ref()
-                    .is_some_and(|(_, _, active)| Arc::ptr_eq(active, &cancelled))
+                    .is_some_and(|active| Arc::ptr_eq(&active.cancelled, &cancelled))
                 {
                     this.speech = None;
                     this.speech_message = result
@@ -3559,6 +3578,22 @@ impl MiniTrans {
         cx.notify();
     }
 
+    fn sentence_speech_text(&self, cx: &Context<Self>) -> &str {
+        let has_chinese = has_chinese_characters(&self.result_query);
+        let target_language = translation_target_language(
+            &self.dictionary_cache_direction(cx),
+            has_chinese,
+            &self.saved_reading.target_language,
+        );
+        dictionary_speech_text(
+            &self.result_query,
+            &self.ai_text,
+            has_chinese && matches!(target_language.as_str(), "英语" | "English"),
+            true,
+            None,
+        )
+    }
+
     fn pronounce_result(&mut self, generation: u64, text: String, cx: &mut Context<Self>) {
         if self.page == 0 && self.auto_speech_generation == Some(generation) {
             self.auto_speech_generation = None;
@@ -3707,11 +3742,13 @@ impl MiniTrans {
                         .ok_or_else(|| "当前 API 模式没有已保存的连接设置。".to_string())?;
                     let endpoint = explanation_cache::endpoint(&settings)?;
                     let mut resolved_headword = None;
-                    if has_chinese
-                        && !request_sentence_mode
-                        && let Some(api_key) =
-                            settings_store::read_key(&mode)?.filter(|key| !key.trim().is_empty())
-                    {
+                    let read_key = || {
+                        settings_store::read_key(&mode)
+                            .map(|value| value.filter(|key| !key.trim().is_empty()))
+                    };
+                    // A failed optional lookup must still allow a local cache hit.
+                    let lookup_key = (has_chinese && !request_sentence_mode).then(read_key);
+                    if let Some(Ok(Some(api_key))) = lookup_key.as_ref() {
                         let mut lookup_response = String::new();
                         let lookup_result = model_client::stream_translation_with_cancel(
                             &mode,
@@ -3721,7 +3758,7 @@ impl MiniTrans {
                             settings.reasoning_enabled,
                             dictionary::chinese_headword_lookup_prompt(),
                             &text,
-                            &api_key,
+                            api_key,
                             || {
                                 if worker_cancelled.load(Ordering::Acquire) {
                                     Err("AI 请求已取消。".to_string())
@@ -3800,8 +3837,8 @@ impl MiniTrans {
                             }
                         }
                     }
-                    let api_key = settings_store::read_key(&mode)?
-                        .filter(|key| !key.trim().is_empty())
+                    let api_key = lookup_key
+                        .unwrap_or_else(read_key)?
                         .ok_or_else(|| "请先在「翻译服务」中配置 API 密钥。".to_string())?;
                     let prompt = if request_sentence_mode {
                         worker_translation_prompt.clone()
@@ -4581,10 +4618,8 @@ impl MiniTrans {
     }
 
     fn render_general_preferences(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let preview_active = self
-            .speech
-            .as_ref()
-            .is_some_and(|(source, _, _)| *source == SpeechSource::Preview);
+        const PREVIEW_TEXT: &str = "Hello! This is a pronunciation preview.";
+        let preview_active = self.speech_active(PREVIEW_TEXT, SpeechSource::Preview);
         let preview = feedback_button("test-tts")
             .ghost()
             .rounded_md()
@@ -4594,11 +4629,7 @@ impl MiniTrans {
             .label(if preview_active { "停止" } else { "试听" })
             .disabled(self.settings_saving)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_speech(
-                    "Hello! This is a pronunciation preview.".into(),
-                    SpeechSource::Preview,
-                    cx,
-                );
+                this.toggle_speech(PREVIEW_TEXT.into(), SpeechSource::Preview, cx);
             }));
         let clear_key = feedback_button("clear-tts-key")
             .ghost()
@@ -5179,28 +5210,18 @@ impl MiniTrans {
                 )),
             )
         };
-        let dictionary_speech_active = self
-            .speech
-            .as_ref()
-            .is_some_and(|(source, _, _)| *source == SpeechSource::Dictionary);
-        let speech_button = |id: &'static str| {
+        let speech_button = |id: &'static str, active: bool| {
             feedback_button(id)
                 .ghost()
                 .icon(
                     Icon::new(gpui_kit_assets::IconName::Volume2).text_color(gpui::rgb(
-                        if dictionary_speech_active {
-                            0x3478e5
-                        } else {
-                            0x94a3b8
-                        },
+                        if active { 0x007aff } else { 0x94a3b8 },
                     )),
                 )
-                .when(dictionary_speech_active, |button| {
-                    button.bg(gpui::rgb(0xeaf2ff))
-                })
+                .when(active, |button| button.bg(gpui::rgba(0x007aff14)))
         };
-        let animate_speech_button = |button: Button, id: &'static str| {
-            if dictionary_speech_active && appearance.motion_level != 0 {
+        let animate_speech_button = |button: Button, id: &'static str, active: bool| {
+            if active && appearance.motion_level != 0 {
                 button
                     .with_animation(
                         format!("{id}-speech-active"),
@@ -5233,8 +5254,10 @@ impl MiniTrans {
             .items_center()
             .gap(px(5.))
             .when(self.result && sentence_mode, |this| {
+                let active = self.speech.is_some()
+                    && self.speech_active(self.sentence_speech_text(cx), SpeechSource::Dictionary);
                 this.child(animate_speech_button(
-                    speech_button("read-source")
+                    speech_button("read-source", active)
                         .size(px(30.))
                         .rounded(px(10.))
                         .tooltip(if translation_only_mode {
@@ -5243,26 +5266,11 @@ impl MiniTrans {
                             "朗读原文"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let source = this.result_query.as_str();
-                            let source_has_chinese = has_chinese_characters(source);
-                            let direction = this.dictionary_cache_direction(cx);
-                            let target_language = translation_target_language(
-                                &direction,
-                                source_has_chinese,
-                                this.saved_reading.target_language.as_str(),
-                            );
-                            let text = dictionary_speech_text(
-                                source,
-                                &this.ai_text,
-                                source_has_chinese
-                                    && matches!(target_language.as_str(), "英语" | "English"),
-                                true,
-                                None,
-                            )
-                            .to_string();
+                            let text = this.sentence_speech_text(cx).to_owned();
                             this.toggle_speech(text, SpeechSource::Dictionary, cx);
                         })),
                     "read-source",
+                    active,
                 ))
             })
             .child(
@@ -5920,6 +5928,7 @@ impl MiniTrans {
                         };
                         let spoken_word = entry.word.clone();
                         let hover_word = spoken_word.clone();
+                        let speech_active = self.speech_active(&spoken_word, SpeechSource::Dictionary);
                         this.when(compact, |this| this.py(px(8.)).px(px(15.)))
                         .when(single_word && !compact, |this| this.py(px(13.)).px(px(15.)))
                         .child(
@@ -5944,7 +5953,7 @@ impl MiniTrans {
                                         .child(entry.word.clone()),
                                 )
                                 .child(animate_speech_button(
-                                    speech_button("read-word")
+                                    speech_button("read-word", speech_active)
                                         .when(single_word, |button| button.with_size(px(27.)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_speech(spoken_word.clone(), SpeechSource::Dictionary, cx);
@@ -5966,6 +5975,7 @@ impl MiniTrans {
                                             }
                                         })),
                                     "read-word",
+                                    speech_active,
                                 ))
                                 .when_some(entry.source_chinese.clone(), |row, source| {
                                     row.child(

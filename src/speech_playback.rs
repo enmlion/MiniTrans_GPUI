@@ -1,15 +1,60 @@
+pub(crate) struct PlaybackKey {
+    pub text: String,
+    pub sentence_generation: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TogglePlayback {
     Started,
     Stopped,
 }
 
-pub(crate) fn toggle_playback(active_key: Option<&str>, requested_key: &str) -> TogglePlayback {
-    let requested_key = requested_key.trim();
-    if active_key == Some(requested_key) {
+pub(crate) fn toggle_playback(
+    active_key: Option<&PlaybackKey>,
+    text: &str,
+    sentence_generation: Option<u64>,
+) -> TogglePlayback {
+    // The sentence button survives streaming updates. Other windows can still
+    // stop the same audio by matching the text that was actually spoken.
+    if active_key.is_some_and(|active| {
+        if let (Some(active), Some(requested)) = (active.sentence_generation, sentence_generation) {
+            active == requested
+        } else {
+            active.text == text.trim()
+        }
+    }) {
         TogglePlayback::Stopped
     } else {
         TogglePlayback::Started
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlaybackKey, TogglePlayback, toggle_playback};
+
+    #[test]
+    fn speech_toggle_tracks_the_sentence_task_and_cross_window_audio() {
+        let key = PlaybackKey {
+            text: "Can you".into(),
+            sentence_generation: Some(1),
+        };
+        assert_eq!(
+            toggle_playback(Some(&key), "Can you help?", Some(1)),
+            TogglePlayback::Stopped
+        );
+        assert_eq!(
+            toggle_playback(Some(&key), "Can you", Some(2)),
+            TogglePlayback::Started
+        );
+        assert_eq!(
+            toggle_playback(Some(&key), " Can you ", None),
+            TogglePlayback::Stopped
+        );
+        assert_eq!(
+            toggle_playback(Some(&key), "another word", None),
+            TogglePlayback::Started
+        );
     }
 }
 

@@ -4,7 +4,9 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.1.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。Windows 的 `build.rs` 将应用图标和版本资源嵌入 release 可执行文件。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.1.1`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
+
+构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。文件版本和产品版本的数值字段均为 `1,1,1,0`，字符串均为 `1.1.1`。
 
 主要依赖分层如下：
 
@@ -28,7 +30,7 @@ cargo run
 
 `cargo check` 检查编译，`cargo run` 构建并运行 GUI。
 
-Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.1.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
+Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.1.1.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
@@ -61,7 +63,7 @@ Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build -
 1. 根视图读取查询文本、当前 API 配置、方向和解释模式。
 2. 根据文本长度、语言和查询类型选择词典查询、句子翻译或解释路径。在「英汉互译」中，汉字输入确定目标语言为英语，英文输入确定目标语言为简体中文，保存的目标语言偏好不会覆盖该方向规则。
 3. 创建新的结果代次并更新界面状态。旧代次到达的事件会被丢弃。
-4. 英文词条查询 ECDICT；非句子中文词条先通过模型客户端请求结构化词头 JSON。句子翻译或词条讲解随后按各自缓存规则查询 SQLite，再决定是否继续调用模型。
+4. 英文词条查询 ECDICT。主窗口查询中文词条时，若能读取非空凭据，先通过模型客户端请求结构化词头 JSON。句子翻译或词条讲解随后按各自缓存规则查询 SQLite，再决定是否继续调用模型。
 5. 在 GPUI 后台执行器启动网络/缓存工作。模型响应通过流式回调写入线程安全事件队列。
 6. 前台 GPUI 任务轮询队列并更新视图。完成、错误、取消和进度事件都在根视图对应的 UI 状态中呈现。
 7. 查询成功后按设置决定是否启动语音播放。
@@ -85,7 +87,9 @@ flowchart TD
 
 英文句子输入可能显示语法分析和写作润色工具。中文句子使用翻译路径。中文词头反查返回英文词头、短释义、英美音标、词性释义和词形，解析成功后由结果卡片显示。中文词条的解释请求仍以原始中文为用户查询，系统提示词接收反查出的英文词头并要求核心小节以目标英文表达开头、高亮该英文表达。词头反查结果不复用解释缓存键。
 
-词条解释缓存按原始查询文本和方向兼容旧键。中文词条缓存命中时还校验核心高亮是否含当前反查出的英文词头，旧缓存不符合时重新生成。句子缓存键包含目标语言与系统提示词，中文到英文和英文到中文不会共用同一缓存项。
+词条解释缓存按原始查询文本和方向兼容旧键。主窗口反查中文词条时，即使凭据缺失或读取失败，普通查询仍可使用本地解释缓存。缓存未命中或强制刷新需要调用模型时，才报告相应的凭据错误。
+
+反查得到非空英文词头后，`cached_chinese_explanation_matches_headword` 取核心小节正文中首个显式标记的完整词头，在界面缩短或推断高亮前比较。两端去除空白，忽略 ASCII 大小写，要求全文相等（例如 `can` 与 `canister` 不匹配）。标记缺失或不匹配时重新生成解释。句子缓存键包含目标语言与系统提示词，中文到英文和英文到中文不会共用同一缓存项。
 
 ## 5. 句子工具任务
 
@@ -102,6 +106,10 @@ flowchart TD
 ## 7. Windows 选中文本与托盘
 
 选中文本流程分布在 `selection.rs`、`selection_windows.rs` 和 `selection_translation.rs`。Windows 集成安装选区监测/覆盖层并创建紧凑工具栏及独立翻译窗口。选区事件经异步通道送至 UI 侧处理。工具栏动作包括翻译、复制和展开到主查询。独立翻译窗口有固定、复制、重试/刷新和语音等操作。Escape 或窗口外点击会隐藏临时工具窗口。
+
+弹窗接收新选区时由 `is_popup_sentence` 判定显示模式，流式更新沿用该判定。例如 `I love you` 按整句显示，`look  forward to` 归一化空白后命中短语表。词条和整句的原文区高度上限均为 88 px，超出时可纵向滚动。
+
+`TranslationText::from_word_markdown` 解析词条的音标、词性和释义。`from_sentence` 按纯文本显示整句译文，保留词典标签、Markdown 符号、缩进和空行。复制按钮取完整译文，拖选复制按原始 UTF-8 字节偏移截取选区，保留跨行的 CRLF。多行选区高亮按实际布局行高绘制。
 
 托盘由独立 Windows 消息循环线程处理通知图标和菜单事件。托盘左键请求恢复主窗口。右键菜单包含划词启停、主窗口/设置恢复和退出动作。单实例模块把恢复请求交给已有实例的窗口或托盘流程。
 
@@ -188,6 +196,8 @@ endpoint 校验要求 HTTP 或 HTTPS，拒绝 URL 内嵌用户名/密码及 frag
 Windows `speech_playback.rs` 串行化音频播放。MP3 播放写入临时音频文件并使用 Windows MCI，结束时清理播放器。系统语音经 COM/SAPI 运行，可按文本语言和请求的英语口音选择 voice，并支持取消。非 Windows 播放/系统语音实现返回不可用错误。
 
 主界面的朗读目标由 `main.rs` 按查询方向选择：中文词条使用反查出的英文词头，中文句子在英文译文有效时使用译文，英文词条和句子使用英文原文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
+
+朗读按钮的高亮和再次点击停止共用 `speech_playback::toggle_playback` 的判定。当前播放和新请求都来自主窗口句子模式时，按 `ai_generation` 匹配。同一任务的译文在流式追加后仍能停止原朗读，不同任务即使文本相同也会重新播放。其余情况（包括跨窗口操作）按去除两端空白后的实际朗读文本匹配。弹窗隐藏或重新翻译时，`stop_selection_speech` 只取消由划词弹窗发起的朗读，并通知主窗口更新高亮。
 
 TTS 主要边界如下：
 
