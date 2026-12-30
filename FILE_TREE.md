@@ -19,6 +19,7 @@ MiniTrans_GPUI/
 ├── Cargo.lock
 ├── Cargo.toml
 ├── FILE_TREE.md
+├── README.md
 ├── src/
 │   ├── appearance_motion.rs
 │   ├── cache_generation.rs
@@ -42,6 +43,7 @@ MiniTrans_GPUI/
 │   ├── speech_playback.rs
 │   ├── tray.rs
 │   └── tts.rs
+├── TECHNICAL.md
 └── vendor/
     ├── gpui-base/
     │   ├── Cargo.toml

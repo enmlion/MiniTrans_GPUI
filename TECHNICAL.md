@@ -1,0 +1,246 @@
+# MiniTrans_GPUI 技术说明
+
+本文档记录源码中可核对的应用架构、主要状态流、存储模型、网络行为和平台边界。描述来自 Rust 源码与 Cargo manifest。外部服务兼容性、系统权限和目标机器上的运行结果仍需在对应环境验证。
+
+## 1. 构建单元与依赖结构
+
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `0.1.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。
+
+主要依赖分层如下：
+
+| 类别 | 依赖或实现 |
+| --- | --- |
+| 桌面 UI | GPUI、GPUI Component、GPUI Kit Assets |
+| 本地数据 | `rusqlite`，启用 bundled SQLite |
+| HTTP 与流 | `reqwest`、Tokio、Tokio Tungstenite、`futures-util` |
+| 序列化与校验 | Serde、Serde JSON、SHA-2、UUID |
+| Windows 桌面功能 | `keyring`、`windows`、`windows-sys`、Windows MCI/COM/SAPI 等 API |
+| 本地 GPUI 补丁 | `vendor/gpui-base`、`vendor/gpui-component` |
+
+`gpui-base` 和 `gpui-component` 通过 `[patch.crates-io]` 指向 `vendor/`。这些源码与应用编译依赖绑定，更新或移除它们需要同步检查 Cargo patch 和调用方 API。
+
+常用命令如下：
+
+```powershell
+cargo check
+cargo run
+```
+
+`cargo check` 检查编译，`cargo run` 构建并运行 GUI。文档编写过程中没有运行这些命令，没有验证外部服务或平台运行行为。
+
+## 2. 应用入口与窗口生命周期
+
+`src/main.rs` 是模块根和主界面实现位置。它初始化 GPUI 与组件主题，构造 `MiniTrans` 根视图及其应用状态，并创建标题为 MiniTrans、初始尺寸为 920×680 的窗口。主页面、设置页面、查询状态、请求状态、结果状态和多个设置草稿都由这个根视图协调。
+
+Windows 启动流程会先协调单实例。`src/single_instance.rs` 使用 Windows 平台机制判断实例，并将后续恢复请求传递给已有应用。应用初始化托盘后，托盘流程由 `src/tray.rs` 管理。托盘左键恢复主窗口，右键菜单提供划词开关、窗口恢复/设置和退出等操作。
+
+主窗口的关闭处理会检查托盘是否可用以及应用是否处于显式退出流程。托盘可用且应用没有退出时，关闭操作隐藏窗口。托盘不可用或应用明确退出时，关闭流程允许结束应用。
+
+## 3. 根视图状态和页面切换
+
+`MiniTrans` 持有的 UI 状态可归纳为以下几类：
+
+- 页面选择与侧边栏状态。
+- 查询输入、当前结果、结果模式和请求代次。
+- 设置页面的编辑草稿和保存状态。
+- 语音播放状态、欢迎卡片交互状态及句子工具面板状态。
+- 后台任务的事件队列、取消标记和错误/进度状态。
+
+`render` 按当前页选择词典翻译工作区或设置内容，并与侧边栏组合。六个侧边栏页面分别对应词典翻译、翻译服务、提示词、常规偏好、外观与动效、缓存管理。缓存管理页面的实现位于 `cache_page.rs`，侧边栏交互位于 `sidebar.rs`，主滚动区域位于 `main_scroll.rs`。
+
+页面切换由 `navigate_to` 一类入口集中协调。切换会停止语音、清除状态提示、关闭菜单，并将当前页面草稿按设置类型保存或恢复。服务、提示词、常规偏好和外观页面使用各自的保存流程。侧边栏折叠状态由设置存储层持久化。
+
+## 4. 查询与结果状态流
+
+查询输入在 Enter 时提交，Shift+Enter 插入换行。提交前会去除两端空白，空内容直接返回。用户编辑已有查询时，当前结果代次和句子工具状态会失效，正在进行的旧请求不能覆盖较新的查询结果。
+
+一次查询的主要阶段如下：
+
+1. 根视图读取查询文本、当前 API 配置、方向和解释模式。
+2. 根据文本长度、语言和查询类型选择词典查询、句子翻译或解释路径。
+3. 创建新的结果代次并更新界面状态。旧代次到达的事件会被丢弃。
+4. 查询本地词典或 SQLite 解释缓存，并按当前模式决定是否继续调用模型。
+5. 在 GPUI 后台执行器启动网络/缓存工作。模型响应通过流式回调写入线程安全事件队列。
+6. 前台 GPUI 任务轮询队列并更新视图。完成、错误、取消和进度事件都在根视图对应的 UI 状态中呈现。
+7. 查询成功后按设置决定是否启动语音播放。
+
+```mermaid
+flowchart TD
+    A[查询输入] --> B[main.rs 分类与新代次]
+    B --> C[本地词典与解释缓存查询]
+    C --> D{缓存或本地结果可用}
+    D -->|是| E[更新结果视图]
+    D -->|否| F[model_client 请求]
+    F --> G[SSE 文本增量]
+    G --> H[线程安全事件队列]
+    H --> I[GPUI 前台任务检查代次]
+    I --> E
+    E --> J[解释缓存写入]
+    E --> K[按偏好播放语音]
+```
+
+图中省略了错误、取消和进度分支。每个新查询会产生新代次，前台只接受当前代次对应的事件。
+
+英文句子输入可能显示语法分析和写作润色工具。中文句子使用翻译路径。短词查询可结合本地词典命中、读音信息以及自动或手动解释模式。具体分支由 `main.rs` 的查询分类和设置状态决定。
+
+## 5. 句子工具任务
+
+`sentence_tools.rs` 负责语法分析和写作升级任务，`sentence_tool_view.rs` 负责呈现结果。工具任务会检查输入并通过模型客户端请求结构化结果，再校验结果形状并尽量规范化后写入解释缓存。
+
+面板状态覆盖加载中、成功、失败/重试和关闭等情况。改变查询或关闭面板会设置取消标记，防止过期任务继续更新当前结果。Youdao 模式不支持这条 AI 句子工具路径。
+
+## 6. 侧边栏与动效
+
+`sidebar.rs` 管理六个页面按钮、焦点和可访问性语义。键盘导航支持 Up、Down、Home、End。折叠/展开会驱动宽度动效，并通过 `settings_store.rs` 保存折叠偏好。
+
+`appearance_motion.rs` 集中处理字体、页面显示过渡和加载视觉。页面切换、欢迎卡片及侧栏动效会考虑减少动态效果偏好。资产图标位于 `assets/sidebar/`，主窗口和托盘图标位于 `assets/`。
+
+## 7. Windows 选中文本与托盘
+
+选中文本流程分布在 `selection.rs`、`selection_windows.rs` 和 `selection_translation.rs`。Windows 集成安装选区监测/覆盖层并创建紧凑工具栏及独立翻译窗口。选区事件经异步通道送至 UI 侧处理。工具栏动作包括翻译、复制和展开到主查询。独立翻译窗口有固定、复制、重试/刷新和语音等操作。Escape 或窗口外点击会隐藏临时工具窗口。
+
+托盘由独立 Windows 消息循环线程处理通知图标和菜单事件。托盘左键请求恢复主窗口。右键菜单包含划词启停、主窗口/设置恢复和退出动作。单实例模块把恢复请求交给已有实例的窗口或托盘流程。
+
+这些路径依赖 Windows API 和平台条件编译。无 Windows 环境时，部分语音接口提供不可用错误回退，不能据此推断划词和托盘功能在其他平台可用。
+
+## 8. 词典数据库
+
+`dictionary.rs` 中的 `Dictionary` 持有 SQLite 连接和数据库路径。默认打开流程先探测配置的词典位置与兼容位置，`open_at()` 可针对给定路径打开。数据库以只读标志访问。预期的 ECDICT schema 包含 `stardict` 表，以及 `word`、`phonetic`、`translation`、`pos`、`exchange`、`tag` 等列。查询将数据库记录映射为 `WordEntry`，预设词表还会根据 tag、词频或 Oxford 标记生成。
+
+`validate_and_install()` 接受 `.db` 与 `.sqlite` 文件。安装步骤将源数据复制到目标旁边的临时文件，对临时数据库执行 schema 校验，再持久化替换目标。复制和替换前后会检查取消状态。实现对旧数据路径设置写入保护。
+
+词典位置可通过 `MINITRANS_DICTIONARY_DIR` 指向一个目录或 `ecdict.db` 文件。没有该环境变量时，词典位于所选缓存根目录下的 `dictionary/` 子目录。
+
+## 9. 解释缓存结构与兼容
+
+`explanation_cache.rs` 使用 `minitrans-cache.sqlite` 保存解释记录。核心表 `ai_explanations` 包含 `cache_key`、`query`、`response`、`created_at` 字段，`cache_key` 是主键。SQLite 启用 WAL，设置五秒 busy timeout，缓存访问由进程内互斥锁串行化。
+
+新缓存键通过哈希得到，包含命名空间/版本、API 模式、翻译方向、缓存模式、模型、endpoint 和规范化查询。句子解释还将系统提示词纳入查询哈希输入。词典查询兼容旧的目标语言键。当前键未命中时可探测旧键，命中后会按当前方向键写入。
+
+缓存导出 JSON 使用版本 1 和类型 `minitrans_word_cache`，每条记录包含 key、query、response 和 timestamp。导出先写临时文件，再持久化到目标文件。导入在事务中应用变更，优先完整校验文件和记录边界。新键插入、相同记录跳过、冲突记录仅在导入时间更新时替换。可选旧配置迁移会重新映射匹配的旧词典键。
+
+源码限制导入 JSON 文件不超过 128 MiB、最多 100,000 条记录、查询不超过 256 KiB、响应不超过 2 MiB。统计接口返回记录数和估算字节数，清理在事务中完成。
+
+## 10. 批量解释生成
+
+`cache_generation.rs` 接受 UTF-8 `.txt` 词表，最大 8 MiB。逗号、中文逗号、回车和换行作为分隔符。预览时去除首尾空白和包围引号，按不区分大小写的规则去重，并保留首次拼写。单次最多处理 100,000 个词项，每个词项最多 128 字节。
+
+批量任务使用 `CacheProfile` 绑定服务设置、方向、目标语言和 endpoint。预览结果区分重复项、已缓存项和待生成项。任务并发数范围为 1 到 5，界面可暂停、继续、停止，显示进度并预览失败词项。失败项可以提取用于重试。Youdao 不提供此处需要的 AI 批量解释能力，相关模式会被拒绝。
+
+## 11. 设置文档与凭据
+
+`settings_store.rs` 管理 API 连接、通用偏好、外观、侧栏状态、系统提示词和 TTS 设置。API profile 保存模式、host、path、model、reasoning 选项和模型列表。支持的 API 模式包括 OpenAI Chat、OpenAI Responses、Claude、Gemini 和 Youdao。设置 JSON 使用 `apiProfiles` 保存各模式 profile，同时保留活动 `apiMode` 和兼容根字段。
+
+Windows 设置文档解析到 `%LOCALAPPDATA%/MiniTrans/config.json`。外观与常规偏好作为该设置文档中的字段管理，侧栏折叠状态使用相邻的独立状态文件。
+
+API key 按 API 模式隔离保存在 Windows Credential Manager，TTS key 使用单独凭据项。JSON 配置保存服务 host/model 和 TTS key 是否已配置等状态，不持久化可直接用于认证的密钥值。Windows 之外的凭据操作在源码中返回平台不支持错误。
+
+保存逻辑会拒绝非空的旧版明文 key 字段。设置写入通过临时文件暂存，并比较写入前的原始字节以检测并发修改。凭据更新与设置写入组合时，若设置提交失败，代码会尝试恢复旧凭据值。
+
+## 12. 数据目录与迁移
+
+设置文档和缓存根目录分开解析。缓存根目录的候选优先级为：
+
+1. 已保存的缓存位置偏好。
+2. `MINITRANS_CACHE_DIR` 环境变量。
+3. 旧版自定义缓存设置。
+4. 可写时使用可执行文件旁的便携 `cache/` 目录。
+5. Windows `%LOCALAPPDATA%/MiniTrans`。
+
+缓存根目录下使用 `dictionary/` 和 `tts/` 子目录。缓存根目录选择偏好保存在系统 MiniTrans 设置区域。首次便携启动时会迁移旧 TTS 文件。缓存位置切换会复制 TTS 数据，在目标没有 ECDICT 时复制词典文件，并通过事务合并解释记录。词典查询还保留旧位置回退；写保护逻辑防止对受保护旧数据路径进行缓存或词典写入。
+
+具体位置受环境变量、保存偏好、可执行文件位置和目录可写状态影响。开发排错时应先确认当前进程解析出的路径来源，再检查对应用户数据目录。
+
+## 13. 翻译请求协议
+
+`model_client.rs` 通过 Reqwest 访问选定服务，并将提示词和用户文本发送到模型 endpoint。OpenAI Chat、OpenAI Responses、Claude 和 Gemini 的 SSE 响应由相应解析路径处理。Gemini endpoint 会按模型展开并转换为 SSE 格式。Youdao 不支持流式 AI 解释路径。
+
+endpoint 校验要求 HTTP 或 HTTPS，拒绝 URL 内嵌用户名/密码及 fragment。除 Gemini 路径外，翻译 endpoint 还拒绝 query string。重定向被禁用。连接超时为 8 秒，请求/读取超时为 60 秒。响应必须成功且 content type 为 `text/event-stream`。
+
+事件解析单条 SSE 事件上限为 1 MiB，累计翻译文本上限为 512 KiB。无效事件、服务端错误、截断或被阻断的输出、缺少文本和流过早结束都会作为错误返回。文本增量经 callback 交给 UI，界面不必等待完整响应字符串再显示。
+
+可取消入口会在发送前、同步发送返回后，以及响应读取/事件解析阶段检查取消标记。同步网络调用进行期间不能立即中断，通常等调用返回或超时后由后续检查观察取消状态。该请求流没有自动重试循环。
+
+`fetch_models()` 使用 GET 请求，连接超时为 8 秒、请求超时为 20 秒，JSON 响应上限为 16 MiB。Youdao 在此实现中没有模型列表 endpoint。
+
+| 模式 | 翻译流式路径 | 模型列表路径 | 句子 AI 工具 |
+| --- | --- | --- | --- |
+| OpenAI Chat | SSE | 支持 | 支持 |
+| OpenAI Responses | SSE | 支持 | 支持 |
+| Claude | SSE | 支持 | 支持 |
+| Gemini | SSE，按模型规范化 endpoint | 支持 | 支持 |
+| Youdao | 不能用于流式 AI 解释 | 无模型列表 endpoint | 拒绝 |
+
+该表反映当前源码支持分支。endpoint 可用性、账号权限和 provider 对具体请求格式的兼容性需通过目标账号实测。
+
+## 14. TTS 合成和播放
+
+`tts::synthesize` 校验文本非空、语速为 0.5/1.0/1.5，以及模型与音色配置。缓存文件名由文本、模型、音色、语速和 endpoint 的哈希形成。读取缓存时要求目标为普通文件、大小不超过 32 MiB 且有 MP3 签名。缓存写入失败不会阻断返回已生成音频。
+
+非 DashScope provider 使用 HTTP 合成。base URL 会规范化到语音 endpoint。HTTPS 为默认要求，localhost/loopback 允许 HTTP。URL 不可包含内嵌凭据、query 或 fragment。HTTP 客户端连接超时 8 秒，总超时 30 秒，禁用重定向并请求 MP3。成功响应体上限为 32 MiB。
+
+匹配 DashScope host 时走 WebSocket。连接、发送和读取使用 15 秒超时。实现启动任务、发送文本、结束任务并收集二进制音频帧。provider task 错误、连接过早关闭、空输出和超过 32 MiB 都会失败。取消标记通过与异步网络 future 竞争的方式终止当前请求。返回和缓存前会检查 MP3 framing。
+
+Windows `speech_playback.rs` 串行化音频播放。MP3 播放写入临时音频文件并使用 Windows MCI，结束时清理播放器。系统语音经 COM/SAPI 运行，可按文本语言和请求的英语口音选择 voice，并支持取消。非 Windows 播放/系统语音实现返回不可用错误。
+
+TTS 主要边界如下：
+
+| 阶段 | 校验或限制 |
+| --- | --- |
+| 输入 | 文本非空，语速限定为 0.5、1.0、1.5 |
+| endpoint | 禁止 URL 内嵌凭据、query 和 fragment |
+| 网络 | HTTPS 为默认要求，loopback 允许 HTTP，关闭重定向 |
+| HTTP | connect 8 秒，总超时 30 秒，MP3 响应最大 32 MiB |
+| WebSocket | 连接、发送、读取各阶段使用 15 秒超时 |
+| 缓存 | 以文本、模型、音色、语速和 endpoint 哈希命名，读回时检查文件类型、大小和 MP3 签名 |
+| 取消 | 异步请求与取消 future 竞争，取消时丢弃活动请求 |
+
+## 15. 文件与模块地图
+
+| 文件 | 主要职责 |
+| --- | --- |
+| `src/main.rs` | 应用根视图、页面、查询分类、请求协调、窗口生命周期 |
+| `src/sidebar.rs` | 导航、键盘焦点、折叠状态及动效 |
+| `src/main_scroll.rs` | 主内容滚动布局 |
+| `src/appearance_motion.rs` | 字体、显示过渡和加载效果 |
+| `src/cache_page.rs` | 缓存管理界面、操作状态和进度呈现 |
+| `src/dictionary.rs` | ECDICT SQLite 读取和安装校验 |
+| `src/dictionary_manager.rs` | 词典导入/下载管理 |
+| `src/model_client.rs` | 模型列表与翻译 SSE 请求 |
+| `src/explanation_cache.rs` | 解释缓存 schema、键、导入导出和统计 |
+| `src/cache_storage.rs` | 缓存位置与文件存储辅助 |
+| `src/cache_generation.rs` | 文本列表预览、批量生成、取消和重试辅助 |
+| `src/sentence_tools.rs` | 语法/写作工具的请求和结果校验 |
+| `src/sentence_tool_view.rs` | 句子工具的加载、错误及成功视图 |
+| `src/settings_store.rs` | 设置文档读写和 credential store 协作 |
+| `src/tts.rs` | TTS 配置校验、HTTP/WebSocket 合成、音频缓存 |
+| `src/speech_playback.rs` | MP3 播放和 Windows 系统语音 |
+| `src/selection.rs` | 选中文本处理入口 |
+| `src/selection_windows.rs` | Windows 选区事件、覆盖层和窗口消息 |
+| `src/selection_translation.rs` | 划词翻译窗口流程 |
+| `src/tray.rs` | Windows 托盘与菜单生命周期 |
+| `src/single_instance.rs` | Windows 单实例和恢复请求 |
+| `src/main_window_icon.rs` | Windows 主窗口图标 |
+
+## 16. 调试与变更边界
+
+- 修改查询分流或代次保护时，检查新查询、编辑查询、取消请求和旧响应到达的交错顺序。
+- 修改缓存键时，保留旧方向键兼容行为，并检查 API mode、model、endpoint、查询和句子提示词对键的影响。
+- 修改缓存导入时，保留边界验证、完整文件校验和事务应用语义，避免部分记录写入后留下半成品状态。
+- 修改设置和凭据时，保留 Windows Credential Manager 的边界、旧明文 key 拒绝逻辑、并发修改检测和失败回滚路径。
+- 修改网络解析时，检查 SSE 内容类型、事件大小、累计文本大小、超时、provider error 和取消语义。
+- 修改 TTS 时，分别覆盖 HTTP 与 WebSocket 路径、MP3 framing、缓存大小、loopback HTTP 例外和取消逻辑。
+- 修改平台模块时，验证 `cfg(windows)` 边界以及非 Windows 回退实现。
+
+### 推荐排查顺序
+
+1. 确认当前页面状态和请求代次，判断结果是否被新查询淘汰。
+2. 检查本地词典/缓存命中及缓存键维度，再判断是否实际走到网络请求。
+3. 核对服务模式、endpoint 校验、认证凭据来源和 provider 返回的 SSE 内容类型。
+4. 检查界面错误对应的请求阶段，例如连接、响应状态、SSE 解析或结构化结果校验。
+5. 对 TTS 分别确认 provider 分流、MP3 上限、取消状态和 Windows 播放路径。
+6. 排查本地数据时先从设置、缓存偏好和环境变量还原路径选择，不要假设数据固定在仓库目录。
+
+这一顺序用于区分界面代次、缓存、网络协议和平台播放问题。访问用户的配置或数据库时，只读取排错所需的非敏感元数据，密钥值保留在系统凭据存储中。
+
+`.gitignore` 排除本地缓存、数据库、凭据配置、临时文件和构建输出。`vendor/` 属于 Cargo patch 明确依赖的源码，正常随项目版本控制。文档中没有包含真实凭据或本机缓存内容。
