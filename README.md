@@ -9,9 +9,11 @@ Windows 版本还包含选中文本工具栏、独立翻译窗口、系统托盘
 ### 词典与翻译
 
 - 输入单词、短语或句子并查看结果。
-- 短词查询可结合本地 ECDICT 数据库和所选翻译服务生成解释。
+- 英文短词查询可使用本地 ECDICT 词典。中文单词或短语会由所选翻译服务反查英文词头，并显示音标、中文对应和基础词性释义。
+- 在「英汉互译」模式下，中文输入翻译为英文，英文输入翻译为简体中文。中文词条的 AI 讲解以中文原词查询，同时围绕反查出的英文词头展开。
 - 句子查询可显示翻译结果，部分英文句子场景还提供语法分析和写作润色工具。
 - 结果区域提供翻译风格切换、语音播放和按输入类型显示的句子工具。
+- 英汉互译时，中文词条朗读英文词头，中文句子朗读英文译文，英文输入朗读英文原文。
 - 欢迎页提供推荐词入口，点选推荐项即可开始查询。
 
 ### 服务与提示词
@@ -55,7 +57,18 @@ cargo check
 cargo run
 ```
 
-`cargo check` 用于编译检查。`cargo run` 会构建并启动桌面应用。当前仓库没有单独声明 `[[bin]]`，Cargo 默认从 `src/main.rs` 启动应用。本文档编写时没有执行编译、测试或应用启动，因此这些命令尚未在本轮验证。
+`cargo check` 用于编译检查。`cargo run` 会构建并启动桌面应用。当前仓库没有单独声明 `[[bin]]`，Cargo 默认从 `src/main.rs` 启动应用。
+
+### Windows 安装包
+
+先构建 release 版本，再使用 Inno Setup 6 编译安装脚本：
+
+```powershell
+cargo build --release --manifest-path .\Cargo.toml --target-dir .\target
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" .\installer\minitrans.iss
+```
+
+脚本将生成 `dist\MiniTrans-Setup-1.0.0.exe`，安装主程序和图标。`dist/` 被 Git 忽略，安装包需要单独上传到 Release。
 
 ## 界面操作
 
@@ -85,4 +98,4 @@ vendor/    Cargo path patch 使用的两个 GPUI crate 源码
 
 ## 安全与版本控制
 
-不要把个人配置、数据库、凭据、缓存或构建产物加入版本控制。仓库根目录的 `.gitignore` 已忽略 `target/`、`.cargo-home/`、`.tmp/`、缓存目录、数据库文件、敏感配置文件、日志和临时文件。`vendor/` 是 Cargo 明确引用的依赖源码目录，按项目依赖需要纳入版本控制。
+不要把个人配置、数据库、凭据、缓存或构建产物加入版本控制。仓库根目录的 `.gitignore` 已忽略 `target/`、`.cargo-home/`、`.tmp/`、`dist/`、缓存目录、数据库文件、敏感配置文件、日志和临时文件。`vendor/` 是 Cargo 明确引用的依赖源码目录，按项目依赖需要纳入版本控制。

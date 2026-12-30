@@ -4,7 +4,7 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `0.1.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.0.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 固定当前依赖解析结果。Windows 的 `build.rs` 将应用图标和版本资源嵌入 release 可执行文件。
 
 主要依赖分层如下：
 
@@ -26,7 +26,9 @@ cargo check
 cargo run
 ```
 
-`cargo check` 检查编译，`cargo run` 构建并运行 GUI。文档编写过程中没有运行这些命令，没有验证外部服务或平台运行行为。
+`cargo check` 检查编译，`cargo run` 构建并运行 GUI。
+
+Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.0.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
@@ -57,9 +59,9 @@ Windows 启动流程会先协调单实例。`src/single_instance.rs` 使用 Wind
 一次查询的主要阶段如下：
 
 1. 根视图读取查询文本、当前 API 配置、方向和解释模式。
-2. 根据文本长度、语言和查询类型选择词典查询、句子翻译或解释路径。
+2. 根据文本长度、语言和查询类型选择词典查询、句子翻译或解释路径。在「英汉互译」中，汉字输入确定目标语言为英语，英文输入确定目标语言为简体中文，保存的目标语言偏好不会覆盖该方向规则。
 3. 创建新的结果代次并更新界面状态。旧代次到达的事件会被丢弃。
-4. 查询本地词典或 SQLite 解释缓存，并按当前模式决定是否继续调用模型。
+4. 英文词条查询 ECDICT；非句子中文词条先通过模型客户端请求结构化词头 JSON。句子翻译或词条讲解随后按各自缓存规则查询 SQLite，再决定是否继续调用模型。
 5. 在 GPUI 后台执行器启动网络/缓存工作。模型响应通过流式回调写入线程安全事件队列。
 6. 前台 GPUI 任务轮询队列并更新视图。完成、错误、取消和进度事件都在根视图对应的 UI 状态中呈现。
 7. 查询成功后按设置决定是否启动语音播放。
@@ -81,7 +83,9 @@ flowchart TD
 
 图中省略了错误、取消和进度分支。每个新查询会产生新代次，前台只接受当前代次对应的事件。
 
-英文句子输入可能显示语法分析和写作润色工具。中文句子使用翻译路径。短词查询可结合本地词典命中、读音信息以及自动或手动解释模式。具体分支由 `main.rs` 的查询分类和设置状态决定。
+英文句子输入可能显示语法分析和写作润色工具。中文句子使用翻译路径。中文词头反查返回英文词头、短释义、英美音标、词性释义和词形，解析成功后由结果卡片显示。中文词条的解释请求仍以原始中文为用户查询，系统提示词接收反查出的英文词头并要求核心小节以目标英文表达开头、高亮该英文表达。词头反查结果不复用解释缓存键。
+
+词条解释缓存按原始查询文本和方向兼容旧键。中文词条缓存命中时还校验核心高亮是否含当前反查出的英文词头，旧缓存不符合时重新生成。句子缓存键包含目标语言与系统提示词，中文到英文和英文到中文不会共用同一缓存项。
 
 ## 5. 句子工具任务
 
@@ -183,6 +187,8 @@ endpoint 校验要求 HTTP 或 HTTPS，拒绝 URL 内嵌用户名/密码及 frag
 
 Windows `speech_playback.rs` 串行化音频播放。MP3 播放写入临时音频文件并使用 Windows MCI，结束时清理播放器。系统语音经 COM/SAPI 运行，可按文本语言和请求的英语口音选择 voice，并支持取消。非 Windows 播放/系统语音实现返回不可用错误。
 
+主界面的朗读目标由 `main.rs` 按查询方向选择：中文词条使用反查出的英文词头，中文句子在英文译文有效时使用译文，英文词条和句子使用英文原文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
+
 TTS 主要边界如下：
 
 | 阶段 | 校验或限制 |
@@ -199,12 +205,12 @@ TTS 主要边界如下：
 
 | 文件 | 主要职责 |
 | --- | --- |
-| `src/main.rs` | 应用根视图、页面、查询分类、请求协调、窗口生命周期 |
+| `src/main.rs` | 应用根视图、页面、查询方向与分类、词头卡片、TTS 目标选择、请求协调、窗口生命周期 |
 | `src/sidebar.rs` | 导航、键盘焦点、折叠状态及动效 |
 | `src/main_scroll.rs` | 主内容滚动布局 |
 | `src/appearance_motion.rs` | 字体、显示过渡和加载效果 |
 | `src/cache_page.rs` | 缓存管理界面、操作状态和进度呈现 |
-| `src/dictionary.rs` | ECDICT SQLite 读取和安装校验 |
+| `src/dictionary.rs` | ECDICT SQLite 读取、中文词头 JSON 解析、词典提示词和安装校验 |
 | `src/dictionary_manager.rs` | 词典导入/下载管理 |
 | `src/model_client.rs` | 模型列表与翻译 SSE 请求 |
 | `src/explanation_cache.rs` | 解释缓存 schema、键、导入导出和统计 |
@@ -221,6 +227,8 @@ TTS 主要边界如下：
 | `src/tray.rs` | Windows 托盘与菜单生命周期 |
 | `src/single_instance.rs` | Windows 单实例和恢复请求 |
 | `src/main_window_icon.rs` | Windows 主窗口图标 |
+| `build.rs` | Windows 可执行文件图标和版本资源嵌入 |
+| `installer/minitrans.iss` | Inno Setup 安装包配置 |
 
 ## 16. 调试与变更边界
 
