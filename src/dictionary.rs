@@ -15,19 +15,152 @@ pub struct WordEntry {
     pub exchange: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadwordDefinition {
+    pub pos: String,
+    pub meaning: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChineseHeadwordLookup {
+    pub word: String,
+    pub short_def: String,
+    pub uk_phonetic: String,
+    pub us_phonetic: String,
+    pub definitions: Vec<HeadwordDefinition>,
+    pub word_forms: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChineseHeadwordLookupResponse {
+    word: String,
+    #[serde(rename = "shortDef", alias = "short_def")]
+    short_def: String,
+    #[serde(default)]
+    uk_phonetic: String,
+    #[serde(default)]
+    us_phonetic: String,
+    #[serde(default)]
+    definitions: Vec<HeadwordDefinitionResponse>,
+    #[serde(default)]
+    word_forms: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HeadwordDefinitionResponse {
+    pos: String,
+    meaning: String,
+}
+
+pub fn chinese_headword_lookup_prompt() -> &'static str {
+    "根据用户输入的中文单词或短语，给出最常用、最自然的英文词头对应项，用于英汉词典反查。只返回一个 JSON 对象，不要 Markdown 代码围栏或其他文字，结构必须为 {\"word\":\"英文词头\",\"shortDef\":\"中文对应释义\",\"uk_phonetic\":\"英式音标\",\"us_phonetic\":\"美式音标\",\"definitions\":[{\"pos\":\"v.\",\"meaning\":\"中文基础释义\"}],\"word_forms\":[\"现在分词 running\"]}。word 必须是英文词或短语，音标不加斜线，definitions 按实际词性列出，不确定字段用空字符串或空数组，不要编造。"
+}
+
+pub fn parse_chinese_headword_lookup(response: &str) -> Result<ChineseHeadwordLookup, String> {
+    let start = response
+        .find('{')
+        .ok_or_else(|| "中文词典反查没有返回 JSON。".to_string())?;
+    let end = response
+        .rfind('}')
+        .filter(|end| *end >= start)
+        .ok_or_else(|| "中文词典反查 JSON 不完整。".to_string())?;
+    let parsed: ChineseHeadwordLookupResponse = serde_json::from_str(&response[start..=end])
+        .map_err(|_| "中文词典反查 JSON 格式无效。".to_string())?;
+    let word = parsed.word.trim().to_string();
+    if word.is_empty()
+        || !word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'\'' | b' '))
+    {
+        return Err("中文词典反查没有返回有效英文词头。".to_string());
+    }
+    Ok(ChineseHeadwordLookup {
+        word,
+        short_def: parsed.short_def.trim().to_string(),
+        uk_phonetic: parsed.uk_phonetic.trim().to_string(),
+        us_phonetic: parsed.us_phonetic.trim().to_string(),
+        definitions: parsed
+            .definitions
+            .into_iter()
+            .filter_map(|definition| {
+                let pos = definition.pos.trim();
+                let meaning = definition.meaning.trim();
+                (!pos.is_empty() && !meaning.is_empty()).then(|| HeadwordDefinition {
+                    pos: pos.to_string(),
+                    meaning: meaning.to_string(),
+                })
+            })
+            .collect(),
+        word_forms: parsed
+            .word_forms
+            .into_iter()
+            .map(|form| form.trim().to_string())
+            .filter(|form| !form.is_empty())
+            .collect(),
+    })
+}
+
 pub struct Dictionary {
     connection: Connection,
     path: PathBuf,
 }
 pub fn explanation_prompt(chinese_source: bool) -> String {
+    explanation_prompt_for_headword(chinese_source, None)
+}
+
+pub fn explanation_prompt_for_headword(
+    chinese_source: bool,
+    english_headword: Option<&str>,
+) -> String {
+    let resolved_headword = english_headword.filter(|word| !word.trim().is_empty());
     let subject = if chinese_source {
-        "输入是中文单词或短语。先点明最自然的英文对应词，再围绕该英文表达讲解。"
+        let resolved = resolved_headword
+            .map(|word| format!("词头反查得到的目标英文表达是“{}”。", word.trim()))
+            .unwrap_or_default();
+        format!(
+            "输入是中文单词或短语。{resolved}先点明最自然的英文对应词，再围绕该英文表达讲解，不要把中文原词当成讲解目标。"
+        )
     } else {
-        "围绕用户输入的英文词条或短语讲解。"
+        "围绕用户输入的英文词条或短语讲解。".to_string()
+    };
+    let core_highlight_rule = match (chinese_source, resolved_headword) {
+        (true, Some(word)) => format!(
+            "本节第一句必须以英文目标表达“{}”开头。**必须且仅使用一组** `==...==` 包裹该英文目标表达（可包含词头的简短常用表达），不得高亮中文原词或中文释义。",
+            word.trim()
+        ),
+        _ => "**必须且仅使用一组** `==...==`，只包裹最凝练的核心中文义项短语。".to_string(),
     };
     format!(
-        "你是讲解准确、清楚有重点的英语词典老师。{subject}直接用中文 Markdown 回答，不写开场白、总结或客套话，不输出 JSON、内部标记、年级或考试名称。全文控制在 280～450 个汉字左右，优先保留最有用的信息，不重复解释，不编造词义或搭配。严格按以下四部分组织：\n\n### 核心画面 / 一句话释义\n用 1～2 句话讲清核心意思和具体画面感。若有多个常见义项，只用一两句说明它们之间最自然的联系，不展开罕见义项。**必须且仅使用一组** `==...==`，只包裹最凝练的核心中文义项短语。高亮内容不得含引导词（如“可指”“常指”“是指”“核心是”“核心义为”“核心义项是”“指的是”“泛指”“多指”）、括号中的补充说明或例举、首尾标点、逗号/分号连接的其他分句；不要包裹整句。其他小节不得使用 `==...==`。\n\n### 考试解析\n最多列 2～3 条，每条只用一句话指出该词最值得注意的词形或词性转换、固定搭配或介词、形近易混词、阅读中的熟词生义。只列真实相关且有辨识价值的考点，没有就跳过，不写空话。\n\n### 常见用法与搭配\n只给 3 个最核心的搭配或句型，不另列独立例句清单。每条按“英文搭配（中文意思；极简侧重或避坑提示）—短英文例句（中文翻译）”书写。例句自然、准确、简短。\n\n### 近义词与词性辨析\n本节可省略。确有必要时选 1～2 个最容易混淆的词，用 2～3 句话说明各自适合的语境和侧重点；顺带提及最多 1～2 个常用衍生词性及典型搭配。没有贴切内容时省略，不要凑数。\n\n在「考试解析」「常见用法与搭配」「近义词与词性辨析」中，对关键英文单词、词形及搭配适度使用 Markdown `**...**` 加粗，不得在这些小节使用 `==...==`，也不要过度加粗。"
+        "你是讲解准确、清楚有重点的英语词典老师。{subject}直接用中文 Markdown 回答，不写开场白、总结或客套话，不输出 JSON、内部标记、年级或考试名称。全文控制在 280～450 个汉字左右，优先保留最有用的信息，不重复解释，不编造词义或搭配。严格按以下四部分组织：\n\n### 核心画面 / 一句话释义\n用 1～2 句话讲清核心意思和具体画面感。若有多个常见义项，只用一两句说明它们之间最自然的联系，不展开罕见义项。{core_highlight_rule} 高亮内容不得含引导词（如“可指”“常指”“是指”“核心是”“核心义为”“核心义项是”“指的是”“泛指”“多指”）、括号中的补充说明或例举、首尾标点、逗号/分号连接的其他分句；不要包裹整句。其他小节不得使用 `==...==`。\n\n### 考试解析\n最多列 2～3 条，每条只用一句话指出该词最值得注意的词形或词性转换、固定搭配或介词、形近易混词、阅读中的熟词生义。只列真实相关且有辨识价值的考点，没有就跳过，不写空话。\n\n### 常见用法与搭配\n只给 3 个最核心的搭配或句型，不另列独立例句清单。每条按“英文搭配（中文意思；极简侧重或避坑提示）—短英文例句（中文翻译）”书写。例句自然、准确、简短。\n\n### 近义词与词性辨析\n本节可省略。确有必要时选 1～2 个最容易混淆的词，用 2～3 句话说明各自适合的语境和侧重点；顺带提及最多 1～2 个常用衍生词性及典型搭配。没有贴切内容时省略，不要凑数。\n\n在「考试解析」「常见用法与搭配」「近义词与词性辨析」中，对关键英文单词、词形及搭配适度使用 Markdown `**...**` 加粗，不得在这些小节使用 `==...==`，也不要过度加粗。"
     )
+}
+
+#[cfg(test)]
+mod chinese_headword_tests {
+    use super::{explanation_prompt_for_headword, parse_chinese_headword_lookup};
+
+    #[test]
+    fn parses_legacy_style_chinese_headword_lookup_json() {
+        let parsed = parse_chinese_headword_lookup(
+            r#"{"word":"running","shortDef":"跑步","uk_phonetic":"ˈrʌnɪŋ","us_phonetic":"ˈrʌnɪŋ","definitions":[{"pos":"n.","meaning":"跑步；赛跑运动"},{"pos":"v.","meaning":"run 的现在分词"}],"word_forms":["现在分词 running"]}"#,
+        )
+        .expect("valid headword lookup JSON");
+
+        assert_eq!(parsed.word, "running");
+        assert_eq!(parsed.short_def, "跑步");
+        assert_eq!(parsed.definitions.len(), 2);
+        assert_eq!(parsed.word_forms, ["现在分词 running"]);
+    }
+
+    #[test]
+    fn chinese_explanation_prompt_targets_resolved_english_headword() {
+        let prompt = explanation_prompt_for_headword(true, Some("running"));
+
+        assert!(prompt.contains("第一句必须以英文目标表达“running”开头"));
+        assert!(prompt.contains("包裹该英文目标表达"));
+        assert!(prompt.contains("不得高亮中文原词"));
+        assert!(!prompt.contains("只包裹最凝练的核心中文义项短语"));
+    }
 }
 
 pub fn open_default() -> Result<Dictionary, String> {

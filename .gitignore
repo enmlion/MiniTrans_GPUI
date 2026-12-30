@@ -4,6 +4,7 @@
 /.cargo-home/
 /.tmp/
 /dist/
+installer/output/
 
 cache/
 *.db

@@ -16,9 +16,12 @@ MiniTrans_GPUI/
 │   │   └── sparkles.svg
 │   ├── tray-icon.ico
 │   └── tray-icon.png
+├── build.rs
 ├── Cargo.lock
 ├── Cargo.toml
 ├── FILE_TREE.md
+├── installer/
+│   └── minitrans.iss
 ├── README.md
 ├── src/
 │   ├── appearance_motion.rs
