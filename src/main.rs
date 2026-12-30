@@ -18,6 +18,7 @@ use settings_store::{
     AppearancePreferences, FONT_FAMILY_OPTIONS, FONT_SIZE_OPTIONS, LOADING_OPTIONS, MOTION_OPTIONS,
     TEXT_REVEAL_OPTIONS,
 };
+use std::io::Write;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -2325,7 +2326,7 @@ struct MiniTrans {
     tts_accent: gpui::Entity<ChoiceState>,
     tts_auto_pronounce: bool,
     saved_reading: settings_store::GeneralPreferences,
-    speech: Option<(SpeechSource, Arc<AtomicBool>)>,
+    speech: Option<(SpeechSource, String, Arc<AtomicBool>)>,
     speech_message: String,
     auto_speech_generation: Option<u64>,
     hover_speech: Option<gpui::Task<()>>,
@@ -2372,6 +2373,7 @@ struct MiniTrans {
     chinese_headword: Option<dictionary::ChineseHeadwordLookup>,
     ai_cache_hit: bool,
     ai_generation: u64,
+    ai_request_cancelled: Option<Arc<AtomicBool>>,
     copied: bool,
     dictionary_copy_feedback: Option<gpui::Task<()>>,
     style: usize,
@@ -2470,6 +2472,7 @@ enum SpeechSource {
 
 impl Drop for MiniTrans {
     fn drop(&mut self) {
+        self.cancel_ai_request();
         if let Some(DictionaryJob::Downloading(cancelled)) = &self.dictionary_job {
             dictionary_manager::cancel(cancelled);
         }
@@ -2479,6 +2482,12 @@ impl Drop for MiniTrans {
 }
 
 impl MiniTrans {
+    fn cancel_ai_request(&mut self) {
+        if let Some(cancelled) = self.ai_request_cancelled.take() {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn navigate_to(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.stop_speech();
@@ -2688,11 +2697,19 @@ impl MiniTrans {
     }
 
     pub(crate) fn play_selection_speech(&mut self, text: String, cx: &mut Context<Self>) {
-        self.play_speech(text, SpeechSource::Selection, cx);
+        self.toggle_speech(text, SpeechSource::Selection, cx);
+    }
+
+    pub(crate) fn selection_speech_active(&self, text: &str) -> bool {
+        let requested_key = text.trim();
+        !requested_key.is_empty()
+            && self.speech.as_ref().is_some_and(|(source, active_key, _)| {
+                *source == SpeechSource::Selection && active_key == requested_key
+            })
     }
 
     pub(crate) fn stop_selection_speech(&mut self) {
-        if matches!(self.speech, Some((SpeechSource::Selection, _))) {
+        if matches!(self.speech, Some((SpeechSource::Selection, _, _))) {
             self.stop_speech();
         }
     }
@@ -2707,16 +2724,35 @@ impl MiniTrans {
     fn stop_speech(&mut self) {
         self.hover_speech = None;
         self.auto_speech_generation = None;
-        if let Some((_, cancelled)) = self.speech.take() {
+        if let Some((_, _, cancelled)) = self.speech.take() {
             cancelled.store(true, Ordering::Release);
         }
         self.speech_message.clear();
+    }
+
+    fn toggle_speech(&mut self, text: String, source: SpeechSource, cx: &mut Context<Self>) {
+        let request_key = text.trim();
+        if request_key.is_empty() {
+            return;
+        }
+        let active_key = self
+            .speech
+            .as_ref()
+            .map(|(_, active_key, _)| active_key.as_str());
+        match speech_playback::toggle_playback(active_key, request_key) {
+            speech_playback::TogglePlayback::Stopped => {
+                self.stop_speech();
+                cx.notify();
+            }
+            speech_playback::TogglePlayback::Started => self.play_speech(text, source, cx),
+        }
     }
 
     fn play_speech(&mut self, text: String, source: SpeechSource, cx: &mut Context<Self>) {
         if text.trim().is_empty() {
             return;
         }
+        let request_key = text.trim().to_owned();
         self.stop_speech();
         let preview = source == SpeechSource::Preview;
         let preferences = if preview {
@@ -2744,7 +2780,7 @@ impl MiniTrans {
             preferences.tts_voice_us
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.speech = Some((source, cancelled.clone()));
+        self.speech = Some((source, request_key, cancelled.clone()));
         if preview {
             self.speech_message = "正在朗读…".into();
         }
@@ -2782,7 +2818,7 @@ impl MiniTrans {
                 if this
                     .speech
                     .as_ref()
-                    .is_some_and(|(_, active)| Arc::ptr_eq(active, &cancelled))
+                    .is_some_and(|(_, _, active)| Arc::ptr_eq(active, &cancelled))
                 {
                     this.speech = None;
                     this.speech_message = result
@@ -3312,6 +3348,7 @@ impl MiniTrans {
             self.reset_search();
         } else {
             self.reset_sentence_tool();
+            self.cancel_ai_request();
             self.ai_generation = self.ai_generation.wrapping_add(1);
             self.ai_status.clear();
             self.ai_text.clear();
@@ -3406,6 +3443,7 @@ impl MiniTrans {
 
     fn reset_search(&mut self) {
         self.stop_speech();
+        self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
         self.ai_status.clear();
         self.ai_text.clear();
@@ -3570,7 +3608,10 @@ impl MiniTrans {
         self.stop_speech();
         let same_query = self.result_query == trimmed;
         self.result_query = trimmed.to_string();
+        self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.ai_request_cancelled = Some(cancelled.clone());
         self.chinese_headword = None;
         let generation = self.ai_generation;
         self.auto_speech_generation =
@@ -3611,6 +3652,7 @@ impl MiniTrans {
             self.ai_status.clear();
             self.ai_cache_hit = false;
             self.status.clear();
+            self.cancel_ai_request();
             cx.notify();
             return;
         }
@@ -3644,9 +3686,23 @@ impl MiniTrans {
         let worker_translation_prompt = translation_prompt.clone();
         let events = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let worker_events = events.clone();
+        let worker_cancelled = cancelled.clone();
         cx.background_executor()
             .spawn(async move {
+                let push_event = |event| {
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(mut queue) = worker_events.lock()
+                        && !worker_cancelled.load(Ordering::Acquire)
+                    {
+                        queue.push_back(event);
+                    }
+                };
                 let result = (|| {
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return Err("AI 请求已取消。".to_string());
+                    }
                     let settings = settings_store::load(Some(&mode))?
                         .ok_or_else(|| "当前 API 模式没有已保存的连接设置。".to_string())?;
                     let endpoint = explanation_cache::endpoint(&settings)?;
@@ -3657,7 +3713,7 @@ impl MiniTrans {
                             settings_store::read_key(&mode)?.filter(|key| !key.trim().is_empty())
                     {
                         let mut lookup_response = String::new();
-                        let lookup_result = model_client::stream_translation(
+                        let lookup_result = model_client::stream_translation_with_cancel(
                             &mode,
                             &settings.host,
                             &settings.path,
@@ -3666,17 +3722,32 @@ impl MiniTrans {
                             dictionary::chinese_headword_lookup_prompt(),
                             &text,
                             &api_key,
-                            |delta| lookup_response.push_str(&delta),
+                            || {
+                                if worker_cancelled.load(Ordering::Acquire) {
+                                    Err("AI 请求已取消。".to_string())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |delta| {
+                                if !worker_cancelled.load(Ordering::Acquire) {
+                                    lookup_response.push_str(&delta);
+                                }
+                            },
                         );
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return Err("AI 请求已取消。".to_string());
+                        }
                         if lookup_result.is_ok()
                             && let Ok(headword) =
                                 dictionary::parse_chinese_headword_lookup(&lookup_response)
                         {
                             resolved_headword = Some(headword.clone());
-                            if let Ok(mut queue) = worker_events.lock() {
-                                queue.push_back(AiStreamEvent::ChineseHeadword(headword));
-                            }
+                            push_event(AiStreamEvent::ChineseHeadword(headword));
                         }
+                    }
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return Err("AI 请求已取消。".to_string());
                     }
                     let cache_key = if request_sentence_mode {
                         explanation_cache::sentence_cache_key(
@@ -3711,6 +3782,9 @@ impl MiniTrans {
                                 &text,
                             )?
                         };
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return Err("AI 请求已取消。".to_string());
+                        }
                         if let Some(cached) = cached {
                             let cache_matches_resolved_headword = !has_chinese
                                 || resolved_headword.as_ref().is_none_or(|headword| {
@@ -3720,10 +3794,8 @@ impl MiniTrans {
                                     )
                                 });
                             if cache_matches_resolved_headword {
-                                if let Ok(mut queue) = worker_events.lock() {
-                                    queue.push_back(AiStreamEvent::Cached(cached));
-                                    queue.push_back(AiStreamEvent::Done(Ok(())));
-                                }
+                                push_event(AiStreamEvent::Cached(cached));
+                                push_event(AiStreamEvent::Done(Ok(())));
                                 return Ok(());
                             }
                         }
@@ -3740,7 +3812,7 @@ impl MiniTrans {
                         )
                     };
                     let mut full_text = String::new();
-                    let result = model_client::stream_translation(
+                    let result = model_client::stream_translation_with_cancel(
                         &mode,
                         &settings.host,
                         &settings.path,
@@ -3749,20 +3821,31 @@ impl MiniTrans {
                         &prompt,
                         &text,
                         &api_key,
-                        |delta| {
-                            full_text.push_str(&delta);
-                            if let Ok(mut queue) = worker_events.lock() {
-                                queue.push_back(AiStreamEvent::Delta(delta));
+                        || {
+                            if worker_cancelled.load(Ordering::Acquire) {
+                                Err("AI 请求已取消。".to_string())
+                            } else {
+                                Ok(())
                             }
                         },
+                        |delta| {
+                            if worker_cancelled.load(Ordering::Acquire) {
+                                return;
+                            }
+                            full_text.push_str(&delta);
+                            push_event(AiStreamEvent::Delta(delta));
+                        },
                     );
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return Err("AI 请求已取消。".to_string());
+                    }
                     if result.is_ok() && !full_text.trim().is_empty() {
                         explanation_cache::save_explanation(&cache_key, &text, &full_text)?;
                     }
                     result
                 })();
-                if let Ok(mut queue) = worker_events.lock() {
-                    queue.push_back(AiStreamEvent::Done(result));
+                if !worker_cancelled.load(Ordering::Acquire) {
+                    push_event(AiStreamEvent::Done(result));
                 }
             })
             .detach();
@@ -3799,6 +3882,7 @@ impl MiniTrans {
                                 this.ai_text = cached;
                                 this.ai_cache_hit = true;
                                 this.ai_status = "已完成".into();
+                                this.ai_request_cancelled = None;
                                 this.status = if request_sentence_mode {
                                     "翻译缓存命中"
                                 } else {
@@ -3814,6 +3898,7 @@ impl MiniTrans {
                             }
                             AiStreamEvent::Done(Ok(())) => {
                                 this.ai_status = "已完成".into();
+                                this.ai_request_cancelled = None;
                                 this.status = if this.ai_cache_hit {
                                     "AI 深度讲解缓存命中".into()
                                 } else if sentence_mode {
@@ -3831,6 +3916,7 @@ impl MiniTrans {
                             AiStreamEvent::Done(Err(error)) => {
                                 this.auto_speech_generation = None;
                                 this.ai_status = format!("请求失败：{error}");
+                                this.ai_request_cancelled = None;
                                 this.status = this.ai_status.clone();
                                 finished = true;
                             }
@@ -4498,7 +4584,7 @@ impl MiniTrans {
         let preview_active = self
             .speech
             .as_ref()
-            .is_some_and(|(source, _)| *source == SpeechSource::Preview);
+            .is_some_and(|(source, _, _)| *source == SpeechSource::Preview);
         let preview = feedback_button("test-tts")
             .ghost()
             .rounded_md()
@@ -4508,20 +4594,11 @@ impl MiniTrans {
             .label(if preview_active { "停止" } else { "试听" })
             .disabled(self.settings_saving)
             .on_click(cx.listener(|this, _, _, cx| {
-                if this
-                    .speech
-                    .as_ref()
-                    .is_some_and(|(source, _)| *source == SpeechSource::Preview)
-                {
-                    this.stop_speech();
-                    cx.notify();
-                } else {
-                    this.play_speech(
-                        "Hello! This is a pronunciation preview.".into(),
-                        SpeechSource::Preview,
-                        cx,
-                    );
-                }
+                this.toggle_speech(
+                    "Hello! This is a pronunciation preview.".into(),
+                    SpeechSource::Preview,
+                    cx,
+                );
             }));
         let clear_key = feedback_button("clear-tts-key")
             .ghost()
@@ -5105,7 +5182,7 @@ impl MiniTrans {
         let dictionary_speech_active = self
             .speech
             .as_ref()
-            .is_some_and(|(source, _)| *source == SpeechSource::Dictionary);
+            .is_some_and(|(source, _, _)| *source == SpeechSource::Dictionary);
         let speech_button = |id: &'static str| {
             feedback_button(id)
                 .ghost()
@@ -5183,7 +5260,7 @@ impl MiniTrans {
                                 None,
                             )
                             .to_string();
-                            this.play_speech(text, SpeechSource::Dictionary, cx);
+                            this.toggle_speech(text, SpeechSource::Dictionary, cx);
                         })),
                     "read-source",
                 ))
@@ -5870,7 +5947,7 @@ impl MiniTrans {
                                     speech_button("read-word")
                                         .when(single_word, |button| button.with_size(px(27.)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.play_speech(spoken_word.clone(), SpeechSource::Dictionary, cx);
+                                            this.toggle_speech(spoken_word.clone(), SpeechSource::Dictionary, cx);
                                         }))
                                         .on_hover(cx.listener(move |this, hovered, _, cx| {
                                             this.hover_speech = None;
@@ -6426,7 +6503,50 @@ fn set_window_always_on_top(_: &Window, _: bool) -> bool {
     false
 }
 
+fn install_crash_panic_hook() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(local_app_data).join("MiniTrans_GPUI");
+        if std::fs::create_dir_all(&directory).is_err() {
+            return;
+        }
+        let path = directory.join("crash.log");
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        let payload = if let Some(message) = panic_info.payload().downcast_ref::<&'static str>() {
+            *message
+        } else if panic_info.payload().is::<String>() {
+            "<redacted owned string panic payload>"
+        } else {
+            "<redacted non-string panic payload>"
+        };
+        let location = panic_info.location();
+        let (file_name, line, column) = location.map_or(("unknown", 0, 0), |location| {
+            (location.file(), location.line(), location.column())
+        });
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let _ = writeln!(
+            file,
+            "timestamp_unix_seconds={timestamp}\npayload={payload}\nlocation={file_name}:{line}:{column}\nbacktrace:\n{backtrace}\n"
+        );
+    }));
+}
+
 fn main() {
+    install_crash_panic_hook();
+
     #[cfg(target_os = "windows")]
     let _instance_guard = match single_instance::acquire() {
         Ok(Some(guard)) => guard,
@@ -6855,6 +6975,7 @@ fn main() {
                             chinese_headword: None,
                             ai_cache_hit: false,
                             ai_generation: 0,
+                            ai_request_cancelled: None,
                             copied: false,
                             dictionary_copy_feedback: None,
                             style: 0,

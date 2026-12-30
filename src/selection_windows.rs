@@ -2,6 +2,7 @@
 mod windows {
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeSet,
         ops::Range,
         rc::Rc,
         sync::{
@@ -31,8 +32,9 @@ mod windows {
         Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM},
         Graphics::{
             Dwm::{
-                DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+                DWMNCRP_DISABLED, DWMNCRP_ENABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -73,8 +75,8 @@ mod windows {
     const TRANSLATOR_WIDTH: f32 = 392.;
     const TRANSLATOR_RADIUS: f32 = 12.;
     const TRANSLATOR_CHROME: f32 = 163.;
-    const TRANSLATOR_MIN_RESULT: f32 = 62.;
-    const TRANSLATOR_MAX_HEIGHT: f32 = 568.;
+    const TRANSLATOR_MIN_RESULT: f32 = 162.;
+    const TRANSLATOR_MAX_HEIGHT: f32 = 560.;
     const BLUE: u32 = 0x007aff;
     const DIVIDER: u32 = 0xe9eaee;
     thread_local! {
@@ -476,6 +478,7 @@ mod windows {
         copied: bool,
         copy_generation: u64,
         scroll: ScrollHandle,
+        source_scroll: ScrollHandle,
         measured_height: Rc<Cell<Pixels>>,
     }
 
@@ -510,17 +513,19 @@ mod windows {
                 view.result_selection.end_drag();
             })
             .detach();
+            cx.observe(&main_view, |_, _, cx| cx.notify()).detach();
             cx.subscribe_in(
                 &language,
                 window,
                 |view, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
                     if let SelectEvent::Confirm(Some(label)) = event
                         && let Some(target) = LANGUAGES.iter().position(|(_, name)| name == label)
-                        && target != view.target
+                        && LANGUAGES[target].0 != LANGUAGES[view.target].0
                     {
+                        let target_code = LANGUAGES[target].0;
                         view.target = target;
                         view.manual_language = true;
-                        view.start_translation(false, window, cx);
+                        view.start_translation_for_target(false, target_code, window, cx);
                     }
                 },
             )
@@ -559,6 +564,7 @@ mod windows {
                 copied: false,
                 copy_generation: 0,
                 scroll: ScrollHandle::new(),
+                source_scroll: ScrollHandle::new(),
                 measured_height: Rc::new(Cell::new(px(0.))),
             }
         }
@@ -576,6 +582,7 @@ mod windows {
                 });
             }
             let anchor = selected.anchor;
+            self.source_scroll.set_offset(point(px(0.), px(0.)));
             self.selected = Some(selected);
             self.visible.set(true);
             self.start_translation(false, window, cx);
@@ -620,11 +627,20 @@ mod windows {
         }
 
         fn start_translation(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+            self.start_translation_for_target(force, LANGUAGES[self.target].0, window, cx);
+        }
+
+        fn start_translation_for_target(
+            &mut self,
+            force: bool,
+            target: &'static str,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
             let Some(selection) = self.selected.as_ref() else {
                 return;
             };
             let text = selection.text.clone();
-            let target = LANGUAGES[self.target].0;
             self.cancel_request();
             self.main_view
                 .update(cx, |view, _| view.stop_selection_speech());
@@ -740,7 +756,17 @@ mod windows {
         }
 
         fn update_result_text(&mut self) {
-            let text = TranslationText::from_markdown(&self.translation);
+            let source = self
+                .selected
+                .as_ref()
+                .map(|selection| selection.text.as_str())
+                .unwrap_or_default();
+            let sentence = is_popup_sentence(source);
+            let text = TranslationText::from_markdown(
+                &self.translation,
+                !sentence && contains_han(source),
+                !sentence && !contains_han(source),
+            );
             let end = self.result_selection.range().end;
             if text.plain.get(..end) != self.result_text.plain.get(..end) {
                 self.result_selection = TranslationSelection::default();
@@ -784,19 +810,25 @@ mod windows {
             cx.stop_propagation();
         }
 
-        fn render_result(&self, line_height: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
+        fn render_result(
+            &self,
+            line_height: Pixels,
+            sentence_selection: bool,
+            cx: &mut Context<Self>,
+        ) -> gpui::AnyElement {
             let selection = self.result_selection.range();
             let mut content = div()
                 .relative()
                 .w_full()
                 .flex()
                 .flex_col()
+                .gap_y(px(5.))
                 .cursor_text()
                 .track_focus(&self.result_focus)
                 .on_key_down(cx.listener(Self::result_shortcuts));
             let mut layouts = Vec::with_capacity(self.result_text.lines.len());
             for line in &self.result_text.lines {
-                let (element, layout) = line.render(line_height, &selection);
+                let (element, layout) = line.render(line_height, &selection, sentence_selection);
                 content = content.child(element);
                 layouts.push(layout);
             }
@@ -891,6 +923,9 @@ mod windows {
                 .as_ref()
                 .map(|item| item.text.clone())
                 .unwrap_or_default();
+            let sentence_selection = is_popup_sentence(&source);
+            let chinese_word = !sentence_selection && contains_han(&source);
+            let speech_active = self.main_view.read(cx).selection_speech_active(&source);
             let busy = self.request.is_some();
             let line_height = font_size * 1.53;
             let result = if self.translation.is_empty() && busy {
@@ -900,7 +935,7 @@ mod windows {
                     "selection-loading".into(),
                 )
             } else {
-                self.render_result(line_height, cx)
+                self.render_result(line_height, sentence_selection, cx)
             };
 
             let measured_height = self.measured_height.clone();
@@ -913,8 +948,9 @@ mod windows {
                             TRANSLATOR_CHROME + TRANSLATOR_MIN_RESULT,
                             TRANSLATOR_MAX_HEIGHT,
                         );
+                        let latest_height = measured_height.clone();
                         with_native_window(window, cx, move |hwnd| {
-                            if visible.get() {
+                            if visible.get() && latest_height.get() == measured {
                                 resize_to_content(hwnd, desired_height);
                             }
                         });
@@ -948,19 +984,14 @@ mod windows {
                         .absolute()
                         .left(gpui::relative(0.5))
                         .ml(px(-40.))
-                        .top(px(8.))
+                        .top(px(9.))
                         .w(px(80.))
-                        .h(px(26.))
+                        .h(px(24.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_full()
-                        .bg(rgb(0xf0f0f4))
-                        .text_color(rgb(0x77787f))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .cursor(gpui::CursorStyle::OpenHand)
-                        .hover(|style| style.bg(rgb(0xe7e8ed)).text_color(rgb(0x555963)))
-                        .child("=")
+                        .child(div().w(px(28.)).h(px(3.)).rounded_full().bg(rgb(0xd1d1d6)))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             begin_native_window_move(window, cx);
                         })
@@ -985,20 +1016,88 @@ mod windows {
                 );
 
             let source_row = div()
-                .h(px(31.))
+                .flex()
+                .flex_col()
+                .gap_y(px(5.))
                 .flex_none()
                 .px(px(15.))
-                .py(px(7.))
-                .bg(rgb(0xf3f3f5))
-                .text_color(rgb(0x60636c))
-                .text_size(px(12.))
-                .truncate()
-                .child(source);
+                .py(px(if sentence_selection { 8. } else { 5. }))
+                .id("selection-source-scroll")
+                .track_scroll(&self.source_scroll)
+                .when(sentence_selection, |row| {
+                    row.mx(px(12.))
+                        .rounded(px(10.))
+                        .bg(rgb(0xf5f5f7))
+                        .max_h(px(88.))
+                        .overflow_y_scroll()
+                        .flex_shrink_0()
+                })
+                .child(
+                    div()
+                        .text_size(px(if sentence_selection || chinese_word {
+                            12.
+                        } else {
+                            21.
+                        }))
+                        .line_height(px(if sentence_selection { 19. } else { 27. }))
+                        .text_color(rgb(if sentence_selection || chinese_word {
+                            0x6e6e73
+                        } else {
+                            0x1d1d1f
+                        }))
+                        .when(!sentence_selection && !chinese_word, |word| {
+                            word.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .child(source),
+                )
+                .when(!sentence_selection, |row| {
+                    row.when_some(self.result_text.part_of_speech.clone(), |row, pos| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(8.))
+                                .gap_y(px(4.))
+                                .when(!pos.is_empty(), |meta| {
+                                    meta.child(
+                                        div()
+                                            .rounded_full()
+                                            .bg(rgb(0xf2f2f7))
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0x6e6e73))
+                                            .child(pos),
+                                    )
+                                })
+                                .when_some(self.result_text.phonetic.clone(), |meta, phonetic| {
+                                    meta.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0x86868b))
+                                            .child(phonetic),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(self.result_text.part_of_speech.is_none(), |row| {
+                        row.when_some(self.result_text.phonetic.clone(), |row, phonetic| {
+                            row.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0x86868b))
+                                    .child(phonetic),
+                            )
+                        })
+                    })
+                });
 
             let language_row = div()
                 .h(px(42.))
                 .w_full()
                 .flex_none()
+                .flex_shrink_0()
                 .border_b_1()
                 .border_color(rgb(DIVIDER))
                 .px(px(12.))
@@ -1013,9 +1112,7 @@ mod windows {
                             .items_center()
                             .rounded(px(7.))
                             .px(px(9.))
-                            .border_1()
-                            .border_color(rgb(0xe0e1e5))
-                            .bg(rgb(0xf5f5f7))
+                            .bg(rgb(0xf2f2f7))
                             .text_color(rgb(0x646a75))
                             .text_size(px(12.))
                             .child("自动检测"),
@@ -1033,9 +1130,9 @@ mod windows {
                         .child(Icon::new(IconName::ArrowRight).size(px(16.))),
                 )
                 .child(
-                    div().flex_1().min_w(px(0.)).child(
+                    div().flex_1().min_w(px(0.)).flex().items_center().child(
                         Select::new(&self.language)
-                            .w_full()
+                            .flex_1()
                             .small()
                             .menu_max_h(px(130.))
                             .accessibility_label("目标语言"),
@@ -1078,7 +1175,7 @@ mod windows {
             let result_row = div()
                 .relative()
                 .flex_1()
-                .min_h(px(0.))
+                .min_h(px(120.))
                 .w_full()
                 .child(scroll)
                 .child(Scrollbar::vertical(&self.scroll));
@@ -1086,8 +1183,9 @@ mod windows {
             let footer = div()
                 .h(px(48.))
                 .flex_none()
+                .flex_shrink_0()
                 .border_t_1()
-                .border_color(rgb(DIVIDER))
+                .border_color(rgb(0xececf0))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -1096,13 +1194,11 @@ mod windows {
                     this.child(
                         div()
                             .rounded_full()
-                            .border_1()
-                            .border_color(rgb(0xcfe6ff))
-                            .bg(rgb(0xeef7ff))
+                            .bg(rgb(0xf2f2f7))
                             .px(px(7.))
                             .py(px(2.))
                             .text_size(px(10.))
-                            .text_color(rgb(0x2563a6))
+                            .text_color(rgb(0x6e6e73))
                             .child("已缓存"),
                     )
                 }))
@@ -1114,6 +1210,13 @@ mod windows {
                         .child(
                             footer_button("selection-read", IconName::Volume2, "朗读原文")
                                 .disabled(self.selected.is_none())
+                                .when(speech_active, |button| {
+                                    button.bg(rgba(0x007aff14)).text_color(rgb(0x007aff)).hover(
+                                        |style| {
+                                            style.bg(rgba(0x007aff14)).text_color(rgb(0x007aff))
+                                        },
+                                    )
+                                })
                                 .on_click(cx.listener(|view, _, _, cx| view.speak(cx))),
                         )
                         .child(
@@ -1149,14 +1252,83 @@ mod windows {
                 .size_full()
                 .flex()
                 .flex_col()
+                .min_h(px(0.))
                 .bg(rgb(0xffffff))
                 .text_color(text_color)
                 .rounded(px(TRANSLATOR_RADIUS))
+                .overflow_hidden()
                 .child(header)
                 .child(source_row)
                 .child(language_row)
                 .child(result_row)
                 .child(footer)
+        }
+    }
+
+    fn contains_han(source: &str) -> bool {
+        source
+            .chars()
+            .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
+    }
+
+    fn is_popup_sentence(source: &str) -> bool {
+        let han_count = source
+            .chars()
+            .filter(|ch| matches!(*ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
+            .count();
+        if han_count >= 8
+            || (han_count >= 4 && source.contains(['，', '。', '！', '？', '；', '：', '、']))
+        {
+            return true;
+        }
+        if source.contains(['.', '!', '?', '。', '！', '？', '；']) {
+            return source
+                .split(|ch: char| !ch.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .take(2)
+                .count()
+                == 2;
+        }
+        let normalized = source.to_lowercase();
+        if matches!(
+            normalized.trim(),
+            "a lot of"
+                | "as well as"
+                | "according to"
+                | "because of"
+                | "by the way"
+                | "in front of"
+                | "look forward to"
+                | "once upon a time"
+                | "out of date"
+                | "take care of"
+                | "the day before"
+        ) {
+            return false;
+        }
+        source
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .take(4)
+            .count()
+            >= 4
+    }
+
+    fn nonempty_text(line: &str) -> Option<String> {
+        let value = line.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    fn append_phonetic(phonetic: &mut Option<String>, value: &str) {
+        let Some(value) = nonempty_text(value) else {
+            return;
+        };
+        match phonetic {
+            Some(existing) => {
+                existing.push_str("   ");
+                existing.push_str(&value);
+            }
+            None => *phonetic = Some(value),
         }
     }
 
@@ -1167,8 +1339,8 @@ mod windows {
             .w(px(27.))
             .h(px(27.))
             .text_color(rgb(0x86868b))
-            .hover(|style| style.bg(rgb(0xf2f5f9)))
-            .active(|style| style.bg(rgb(0xe9eef5)))
+            .hover(|style| style.bg(rgb(0xf2f2f7)).text_color(rgb(0x1d1d1f)))
+            .active(|style| style.bg(rgb(0xe5e5ea)).text_color(rgb(0x007aff)))
             .icon(Icon::new(icon).size(px(15.)))
             .tooltip(label)
     }
@@ -1231,20 +1403,47 @@ mod windows {
     struct TranslationText {
         plain: String,
         lines: Vec<TranslationLine>,
+        part_of_speech: Option<String>,
+        phonetic: Option<String>,
     }
 
     impl TranslationText {
-        fn from_markdown(markdown: &str) -> Self {
+        fn from_markdown(markdown: &str, chinese_word: bool, english_word: bool) -> Self {
             let mut result = Self::default();
-            for (index, line) in markdown.lines().enumerate() {
-                if index != 0 {
+            for source_line in markdown.lines() {
+                let mut line = TranslationLine::from_markdown(
+                    source_line,
+                    result.plain.len(),
+                    chinese_word,
+                    english_word,
+                );
+                match line.kind {
+                    TranslationLineKind::PartOfSpeech => {
+                        result.part_of_speech = nonempty_text(&line.text);
+                        continue;
+                    }
+                    TranslationLineKind::Phonetic => {
+                        append_phonetic(&mut result.phonetic, &line.text);
+                        continue;
+                    }
+                    TranslationLineKind::UkPhonetic => {
+                        append_phonetic(&mut result.phonetic, &format!("英 {}", line.text));
+                        continue;
+                    }
+                    TranslationLineKind::UsPhonetic => {
+                        append_phonetic(&mut result.phonetic, &format!("美 {}", line.text));
+                        continue;
+                    }
+                    _ => {}
+                }
+                if line.text.trim().is_empty() {
+                    continue;
+                }
+                if !result.lines.is_empty() {
                     result.plain.push('\n');
                 }
-                let line = TranslationLine::from_markdown(line, result.plain.len());
-                if let Some(marker) = &line.marker {
-                    result.plain.push_str(marker);
-                    result.plain.push(' ');
-                }
+                line.start = result.plain.len();
+                line.text_start = line.start;
                 result.plain.push_str(&line.text);
                 result.lines.push(line);
             }
@@ -1252,14 +1451,26 @@ mod windows {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TranslationLineKind {
+        Body,
+        Section,
+        PartOfSpeech,
+        Phonetic,
+        UkPhonetic,
+        UsPhonetic,
+        ListItem,
+        Example,
+    }
+
     struct TranslationLine {
         start: usize,
         text_start: usize,
         text: SharedString,
-        marker: Option<SharedString>,
-        indent: Pixels,
         emphasis: Vec<(Range<usize>, HighlightStyle)>,
         marked_ranges: Vec<Range<usize>>,
+        kind: TranslationLineKind,
+        headword: bool,
     }
 
     #[derive(Default)]
@@ -1282,7 +1493,6 @@ mod windows {
                 let contents = &source[offset + delimiter.len()..];
                 if let Some(end) = translation_delimiter(contents, delimiter).filter(|end| *end > 0)
                 {
-                    let start = self.text.len();
                     let mut nested_style = style;
                     match delimiter {
                         "***" => {
@@ -1290,13 +1500,13 @@ mod windows {
                             nested_style.font_style = Some(gpui::FontStyle::Italic);
                         }
                         "**" | "__" => nested_style.font_weight = Some(gpui::FontWeight::BOLD),
-                        "==" => nested_style.color = Some(rgb(0x244b70).into()),
+                        "==" => {
+                            nested_style.color = Some(rgb(0x007aff).into());
+                            nested_style.font_weight = Some(gpui::FontWeight::SEMIBOLD);
+                        }
                         _ => nested_style.font_style = Some(gpui::FontStyle::Italic),
                     }
                     self.append_markdown(&contents[..end], nested_style);
-                    if delimiter == "==" {
-                        self.marked_ranges.push(start..self.text.len());
-                    }
                     source = &contents[end + delimiter.len()..];
                 } else {
                     self.append_text(delimiter, style);
@@ -1325,22 +1535,191 @@ mod windows {
         source.find(delimiter)
     }
 
+    fn is_word_headword(text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || text.ends_with(['.', '。', '!', '！', '?', '？', ';', '；']) {
+            return false;
+        }
+        let normalized = format!(" {} ", text.to_ascii_lowercase());
+        if [
+            " means ",
+            " refers to ",
+            " is a ",
+            " is an ",
+            " is the ",
+            " is to ",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+        {
+            return false;
+        }
+        let words = text
+            .split(|ch: char| ch.is_whitespace() || ch == ',')
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        (1..=4).contains(&words.len())
+            && words.iter().all(|word| {
+                word.bytes()
+                    .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'\''))
+            })
+    }
+
+    fn highlight_core_meaning(inline: &mut TranslationInline) {
+        let text = inline.text.as_str();
+        let quoted = [
+            ('“', '”'),
+            ('「', '」'),
+            ('『', '』'),
+            ('‘', '’'),
+            ('"', '"'),
+        ]
+        .into_iter()
+        .find_map(|(opening, closing)| {
+            let start = text.find(opening)? + opening.len_utf8();
+            let end = text[start..].find(closing)? + start;
+            (start < end).then_some(start..end)
+        });
+        let core = quoted.or_else(|| {
+            let end = text.find(['；', ';'])?;
+            let range = 0..end;
+            let content = text[range.clone()].trim();
+            (!content.is_empty() && content.chars().count() <= 24).then_some(range)
+        });
+        if let Some(range) = core {
+            let mut style = HighlightStyle::default();
+            style.color = Some(rgb(0x007aff).into());
+            style.font_weight = Some(gpui::FontWeight::SEMIBOLD);
+            inline.emphasis.push((range, style));
+        }
+    }
+
+    fn normalize_translation_highlights(
+        text: &str,
+        highlights: &[(Range<usize>, HighlightStyle)],
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        // GPUI builds byte-length runs in input order. Overlapping ranges would
+        // count some bytes twice and can split a character during shaping.
+        let mut boundaries = Vec::new();
+        for (priority, (range, _)) in highlights.iter().enumerate() {
+            if !range.is_empty() && text.get(range.clone()).is_some() {
+                boundaries.push((range.start, priority, true));
+                boundaries.push((range.end, priority, false));
+            }
+        }
+        boundaries.sort_unstable_by_key(|&(offset, _, _)| offset);
+
+        let mut active = BTreeSet::new();
+        let mut previous = 0;
+        let mut normalized = Vec::new();
+        for (offset, priority, starts) in boundaries {
+            if previous < offset
+                && let Some(&latest) = active.last()
+            {
+                let (_, style) = highlights[latest];
+                normalized.push((previous..offset, style));
+            }
+            if starts {
+                active.insert(priority);
+            } else {
+                active.remove(&priority);
+            }
+            previous = offset;
+        }
+        normalized
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn translation_highlights_keep_utf8_run_boundaries_when_styles_overlap() {
+        let line = TranslationLine::from_markdown("**“是否”a** 中文尾", 0, false, true);
+        let mut run_end = 0;
+        let mut highlighted_text = Vec::new();
+        for (range, style) in &line.emphasis {
+            assert!(range.start >= run_end);
+            assert!(line.text.is_char_boundary(range.start));
+            assert!(line.text.is_char_boundary(range.end));
+            highlighted_text.push((&line.text[range.clone()], style.font_weight));
+            run_end = range.end;
+        }
+        assert_eq!(
+            highlighted_text,
+            [
+                ("“", Some(gpui::FontWeight::BOLD)),
+                ("是否", Some(gpui::FontWeight::SEMIBOLD)),
+                ("”a", Some(gpui::FontWeight::BOLD)),
+            ],
+        );
+    }
+
     impl TranslationLine {
-        fn from_markdown(line: &str, start: usize) -> Self {
-            let trimmed = line.trim_start();
-            let indent = px((line.len() - trimmed.len()) as f32 * 8.5 + 2.);
-            let (marker, body) = translation_list_marker(trimmed);
+        fn from_markdown(line: &str, start: usize, chinese_word: bool, english_word: bool) -> Self {
+            let raw_trimmed = line.trim_start();
+            let is_section = raw_trimmed.starts_with("### ") || raw_trimmed.starts_with("## ");
+            let trimmed = raw_trimmed
+                .strip_prefix("### ")
+                .or_else(|| raw_trimmed.strip_prefix("## "))
+                .unwrap_or(raw_trimmed);
+            let (is_list_item, list_body) = translation_list_item(trimmed);
+            let (kind, body) = if is_section {
+                (TranslationLineKind::Section, trimmed)
+            } else if let Some(value) = strip_markdown_label(list_body, "词性") {
+                (TranslationLineKind::PartOfSpeech, value)
+            } else if let Some(value) = strip_markdown_label(list_body, "音标") {
+                (TranslationLineKind::Phonetic, value)
+            } else if let Some(value) = strip_markdown_label(list_body, "英式音标") {
+                (TranslationLineKind::UkPhonetic, value)
+            } else if let Some(value) = strip_markdown_label(list_body, "美式音标") {
+                (TranslationLineKind::UsPhonetic, value)
+            } else if let Some(value) = strip_markdown_label(list_body, "释义") {
+                (TranslationLineKind::Body, value)
+            } else if let Some(value) = strip_markdown_label(list_body, "常见搭配") {
+                (
+                    TranslationLineKind::Section,
+                    if value.is_empty() {
+                        "常见搭配"
+                    } else {
+                        value
+                    },
+                )
+            } else if let Some(value) = strip_markdown_label(list_body, "例句") {
+                (TranslationLineKind::Example, value)
+            } else if is_list_item {
+                (TranslationLineKind::ListItem, list_body)
+            } else {
+                (TranslationLineKind::Body, list_body)
+            };
             let mut inline = TranslationInline::default();
             inline.append_markdown(body, HighlightStyle::default());
-            let text_start = start + marker.as_ref().map_or(0, |marker| marker.len() + 1);
+            let headword = chinese_word
+                && kind == TranslationLineKind::Body
+                && is_word_headword(inline.text.trim());
+            if english_word && kind == TranslationLineKind::Body {
+                highlight_core_meaning(&mut inline);
+            }
+            if kind == TranslationLineKind::Example {
+                let example_translation_start =
+                    inline.text.find("（").or_else(|| inline.text.find(" ("));
+                if let Some(index) = example_translation_start {
+                    let index = if inline.text[index..].starts_with(" (") {
+                        index + 1
+                    } else {
+                        index
+                    };
+                    let mut style = HighlightStyle::default();
+                    style.color = Some(rgb(0x6e6e73).into());
+                    inline.emphasis.push((index..inline.text.len(), style));
+                }
+            }
+            let emphasis = normalize_translation_highlights(&inline.text, &inline.emphasis);
             Self {
                 start,
-                text_start,
+                text_start: start,
                 text: inline.text.into(),
-                marker,
-                indent,
-                emphasis: inline.emphasis,
+                emphasis,
                 marked_ranges: inline.marked_ranges,
+                kind,
+                headword,
             }
         }
 
@@ -1348,29 +1727,36 @@ mod windows {
             &self,
             line_height: Pixels,
             selection: &Range<usize>,
+            sentence_selection: bool,
         ) -> (gpui::AnyElement, TranslationLineLayout) {
-            let mut row = div().flex().items_start();
-            let marker = if let Some(marker) = &self.marker {
-                let marker_len = marker.len();
-                let marker = StyledText::new(marker.clone());
-                let layout = marker.layout().clone();
-                let highlight = translation_background(
-                    &layout,
-                    line_height,
-                    Vec::new(),
-                    shift_selection(selection, self.start, marker_len),
+            let row = div()
+                .flex()
+                .items_start()
+                .when(self.kind == TranslationLineKind::Section, |row| {
+                    row.mt(px(7.))
+                        .mb(px(1.))
+                        .pb(px(4.))
+                        .border_b_1()
+                        .border_color(rgb(0xe5e5ea))
+                        .text_color(rgb(0x86868b))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .when(self.kind == TranslationLineKind::ListItem, |row| {
+                    row.ml(px(6.)).text_color(rgb(0x1d1d1f))
+                })
+                .when(self.kind == TranslationLineKind::Example, |row| {
+                    row.ml(px(5.))
+                        .pl(px(9.))
+                        .py(px(2.))
+                        .border_l_2()
+                        .border_color(rgb(0xd1d1d6))
+                        .text_color(rgb(0x1d1d1f))
+                })
+                .when(
+                    sentence_selection && self.kind == TranslationLineKind::Body,
+                    |row| row.text_color(rgb(0x1d1d1f)),
                 );
-                row = row.gap(px(7.)).pl(self.indent).child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .children(highlight)
-                        .child(marker),
-                );
-                Some(layout)
-            } else {
-                None
-            };
             let text = if self.text.is_empty() {
                 StyledText::new(" ")
             } else {
@@ -1383,32 +1769,61 @@ mod windows {
                 self.marked_ranges.clone(),
                 shift_selection(selection, self.text_start, self.text.len()),
             );
-            let row = row.child(
+            let content = div()
+                .relative()
+                .w_full()
+                .min_w(px(0.))
+                .text_size(px(if sentence_selection {
+                    15.
+                } else if self.headword {
+                    20.
+                } else {
+                    13.
+                }))
+                .when(self.headword, |line| {
+                    line.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .line_height(if sentence_selection {
+                    px(24.)
+                } else {
+                    line_height * 1.1
+                })
+                .children(highlight)
+                .child(text);
+            let content = if self.kind == TranslationLineKind::Example {
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .children(highlight)
-                    .child(text),
-            );
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_y(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x86868b))
+                            .child("例句"),
+                    )
+                    .child(content)
+            } else {
+                content
+            };
+            let row = row.child(content);
             let layout = TranslationLineLayout {
                 start: self.start,
                 text_start: self.text_start,
                 text_len: self.text.len(),
-                marker,
                 text: text_layout,
             };
             (row.into_any_element(), layout)
         }
     }
 
-    fn translation_list_marker(line: &str) -> (Option<SharedString>, &str) {
+    fn translation_list_item(line: &str) -> (bool, &str) {
         if let Some(text) = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("+ "))
         {
-            return (Some("•".into()), text);
+            return (true, text);
         }
         let digits = line.bytes().take_while(u8::is_ascii_digit).count();
         if (1..=9).contains(&digits)
@@ -1416,16 +1831,27 @@ mod windows {
                 .strip_prefix(". ")
                 .or_else(|| line[digits..].strip_prefix(") "))
         {
-            return (Some(line[..digits + 1].to_owned().into()), text);
+            return (true, text);
         }
-        (None, line)
+        (false, line)
+    }
+
+    fn strip_markdown_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+        let after_label = line
+            .strip_prefix("**")
+            .and_then(|line| line.strip_prefix(label))
+            .and_then(|line| line.strip_prefix("**"))
+            .or_else(|| line.strip_prefix(label))?;
+        after_label
+            .strip_prefix('：')
+            .or_else(|| after_label.strip_prefix(':'))
+            .map(str::trim)
     }
 
     struct TranslationLineLayout {
         start: usize,
         text_start: usize,
         text_len: usize,
-        marker: Option<TextLayout>,
         text: TextLayout,
     }
 
@@ -1441,12 +1867,6 @@ mod windows {
             }
             if position.y >= bounds.bottom() {
                 continue;
-            }
-            if let Some(marker) = &line.marker
-                && position.x < bounds.left()
-                && position.y < marker.bounds().bottom()
-            {
-                return line.start + text_index(marker, position, nearest);
             }
             return line.text_start + text_index(&line.text, position, nearest).min(line.text_len);
         }
@@ -1668,6 +2088,16 @@ mod windows {
         if toolbar {
             extended |= WS_EX_NOACTIVATE;
         }
+        let ncrendering_policy = if toolbar {
+            DWMNCRP_DISABLED
+        } else {
+            DWMNCRP_ENABLED
+        };
+        let corner_preference = if toolbar {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
         unsafe {
             for (index, value) in [(GWL_STYLE, style), (GWL_EXSTYLE, extended)] {
                 SetLastError(0);
@@ -1675,8 +2105,9 @@ mod windows {
                     return Err(std::io::Error::last_os_error().to_string());
                 }
             }
-            // Leave the outline to GPUI. Windows 10 may ignore the border
-            // color and corner preference attributes.
+            // Let the translator use native rounded corners while GPUI clips
+            // its white surface to the same radius. Windows 10 may ignore the
+            // border color and corner preference attributes.
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR as u32,
@@ -1686,13 +2117,13 @@ mod windows {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_NCRENDERING_POLICY as u32,
-                (&DWMNCRP_DISABLED as *const i32).cast(),
+                (&ncrendering_policy as *const i32).cast(),
                 size_of::<i32>() as u32,
             );
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&DWMWCP_DONOTROUND as *const i32).cast(),
+                (&corner_preference as *const i32).cast(),
                 size_of::<i32>() as u32,
             );
             if SetWindowPos(

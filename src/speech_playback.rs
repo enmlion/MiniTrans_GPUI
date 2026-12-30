@@ -1,3 +1,18 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TogglePlayback {
+    Started,
+    Stopped,
+}
+
+pub(crate) fn toggle_playback(active_key: Option<&str>, requested_key: &str) -> TogglePlayback {
+    let requested_key = requested_key.trim();
+    if active_key == Some(requested_key) {
+        TogglePlayback::Stopped
+    } else {
+        TogglePlayback::Started
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use std::{

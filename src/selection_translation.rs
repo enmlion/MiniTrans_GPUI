@@ -29,8 +29,13 @@ pub(crate) fn translate(
     let settings = settings_store::load(None)?.ok_or("请先保存翻译接口设置。")?;
     let endpoint = translation_endpoint(&settings)?;
     let sentence = is_sentence_selection(text);
+    let chinese_word = !sentence && target == "en" && contains_han(text);
     let prompt = if sentence {
         selection_sentence_prompt(label)
+    } else if chinese_word {
+        selection_chinese_word_prompt()
+    } else if target != "zh-CN" {
+        selection_target_word_prompt(label)
     } else {
         let configured = settings_store::load_system_prompt()?;
         let template = if configured.trim().is_empty() {
@@ -140,6 +145,21 @@ fn selection_sentence_prompt(target_language: &str) -> String {
     format!(
         "你是专业翻译。请把用户提供的完整句子或段落准确翻译成{target_language}，保留原意、语气和标点。只输出完整译文，不要做词典释义、词性分析、例句、词汇解释或源语言改写。"
     )
+}
+
+fn selection_chinese_word_prompt() -> String {
+    "你是中英双语词典助手。用户输入的是一个中文单词或简短词语，请给出最常用、最自然的英文对应表达。严格按以下纯文本 Markdown 结构输出，不写开场白、结尾、代码围栏或无关说明。第一行必须只写 1 到 3 个英文词头，全部使用小写，多个词头用逗号分隔。之后依次输出词性、英式和美式音标、简洁中文释义、最多 3 条常见英文搭配及中文释义、1 条英文例句及中文译文。音标不可臆造，不确定时填写“暂无”。\n\n词性：v. / n.\n音标：英 /.../  美 /.../\n释义：简洁的中文核心释义\n常见搭配：\n- **英文搭配** — 中文释义\n- **英文搭配** — 中文释义\n例句：English example.（中文译文）\n\n词性标签使用常见缩写。搭配与例句必须自然、准确，避免重复释义。".to_owned()
+}
+
+fn selection_target_word_prompt(target_language: &str) -> String {
+    format!(
+        "You are a concise multilingual dictionary assistant. The requested target language is {target_language}. The user selected one word or a short expression. Give the most natural equivalent in the requested target language and write all definitions, collocations, and example translations in that language. Do not assume Chinese or English is the target, and do not force lowercase or Latin-script headwords. Use a compact entry with the preferred target-language headword first, followed by part of speech, pronunciation when reliable, a concise definition, up to three common collocations, and one natural example with its translation. Omit uncertain pronunciation rather than inventing it. Do not add greetings, code fences, or unrelated commentary."
+    )
+}
+
+fn contains_han(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
 }
 
 // App.tsx used this classification when dispatching a selection translation.

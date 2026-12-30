@@ -4,31 +4,6 @@ use std::io::Read;
 const MAX_JSON_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
-pub fn stream_translation(
-    mode: &str,
-    host: &str,
-    path: &str,
-    model: &str,
-    reasoning_enabled: bool,
-    system_prompt: &str,
-    text: &str,
-    api_key: &str,
-    on_delta: impl FnMut(String),
-) -> Result<(), String> {
-    stream_translation_with_cancel(
-        mode,
-        host,
-        path,
-        model,
-        reasoning_enabled,
-        system_prompt,
-        text,
-        api_key,
-        || Ok(()),
-        on_delta,
-    )
-}
-
 pub(crate) fn stream_translation_with_cancel(
     mode: &str,
     host: &str,
