@@ -1,9 +1,10 @@
 use std::ops::Range;
 
 use gpui::{
-    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point,
-    SharedString, StyledText, Subscription, TextStyleRefinement, Window, transparent_black,
+    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, FocusHandle, GlobalElementId,
+    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels,
+    Point, SharedString, StyledText, Subscription, TextLayout, TextStyleRefinement, Window,
+    transparent_black,
 };
 
 use crate::{
@@ -21,10 +22,12 @@ use crate::{
 pub struct SelectableText {
     id: ElementId,
     handle: Option<TextSelectionHandle>,
+    press_focus: Option<FocusHandle>,
     text: SharedString,
     styled_text: StyledText,
     document_order: Option<u64>,
     text_style: Option<TextStyleRefinement>,
+    may_truncate: bool,
     selection_color: Option<Hsla>,
     reveal_range: Option<Range<usize>>,
     reveal_handler: Option<Box<RevealHandlerFn>>,
@@ -53,14 +56,28 @@ impl SelectableText {
         Self {
             id,
             handle,
+            press_focus: None,
             styled_text: StyledText::new(text.clone()),
             text,
             document_order: Some(0),
             text_style: None,
+            may_truncate: false,
             selection_color: None,
             reveal_range: None,
             reveal_handler: None,
         }
+    }
+
+    /// Gives an owned run a focus target when a mouse selection begins.
+    /// For a caller-provided handle, use [`TextSelectionHandle::focus_with`].
+    pub fn focus_on_press(mut self, focus: FocusHandle) -> Self {
+        self.press_focus = Some(focus);
+        self
+    }
+
+    /// Returns the layout shared by glyph painting and selection geometry.
+    pub fn layout(&self) -> &TextLayout {
+        self.styled_text.layout()
     }
 
     /// Places this run in reading order among the others sharing its handle.
@@ -262,6 +279,9 @@ impl Element for SelectableText {
                 |retained: Option<OwnedSelection>, window| {
                     let retained = retained.unwrap_or_else(|| {
                         let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                        if let Some(focus) = self.press_focus.clone() {
+                            handle.focus_with(move |window, cx| focus.focus(window, cx), cx);
+                        }
                         let refresh = handle.refresh_window_on_change(window, cx);
                         OwnedSelection {
                             handle,
@@ -272,15 +292,12 @@ impl Element for SelectableText {
                 },
             )
         });
-        let (layout_id, ()) = if let Some(style) = self.text_style.clone() {
-            window.with_text_style(Some(style), |window| {
-                self.styled_text
-                    .request_layout(global_id, inspector_id, window, cx)
-            })
-        } else {
+        let (layout_id, ()) = window.with_text_style(self.text_style.clone(), |window| {
+            let style = window.text_style();
+            self.may_truncate = style.text_overflow.is_some() || style.line_clamp.is_some();
             self.styled_text
                 .request_layout(global_id, inspector_id, window, cx)
-        };
+        });
         (layout_id, handle)
     }
 
@@ -318,10 +335,17 @@ impl Element for SelectableText {
             self.register_selection(hitbox.clone(), bounds, handle, window, cx);
         }
         let layout = self.styled_text.layout().clone();
+        // Truncation can replace the tail with an ellipsis. Project against the
+        // displayed UTF-8 bytes so the selection matches the painted glyphs.
+        let text = if self.may_truncate || self.text.len() != layout.len() {
+            SharedString::from(layout.text())
+        } else {
+            self.text.clone()
+        };
         let copy_text_before = handle.projected_copy_text(cx);
         let projection = handle.update_runs(
             &[
-                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                TextSelectionRun::new(text, layout.clone(), bounds)
                     .with_document_order(self.document_order.unwrap_or_default()),
             ],
             cx,

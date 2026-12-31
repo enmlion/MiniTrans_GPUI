@@ -2,9 +2,10 @@
 
 use gpui::{
     Animation, AnimationExt, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context,
-    IntoElement, Render, StyledText, TextLayout, Window, WindowBounds, WindowOptions, canvas, div,
-    point, prelude::*, px, quad, size,
+    ElementId, FocusHandle, IntoElement, Render, SharedString, TextLayout, Window, WindowBounds,
+    WindowOptions, canvas, div, point, prelude::*, px, quad, size,
 };
+use gpui_base::{ElementExt as _, SelectableText};
 use gpui_component::{
     Disableable, Icon, Root, Sizable, StyledExt,
     button::{Button, ButtonVariants},
@@ -54,15 +55,26 @@ mod tts;
 mod update_check;
 mod update_install;
 
+fn dictionary_result_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    focus: &FocusHandle,
+) -> SelectableText {
+    SelectableText::new(id, text)
+        .in_paint_order()
+        .selection_color(gpui::rgba(0x007aff40).into())
+        .focus_on_press(focus.clone())
+}
+
 fn render_ai_output(
     text: &str,
-    markdown: bool,
+    explanation_focus: Option<&FocusHandle>,
     streaming: bool,
     id_prefix: &str,
     generation: u64,
     preferences: AppearancePreferences,
 ) -> impl IntoElement {
-    let text = if markdown && streaming {
+    let text = if explanation_focus.is_some() && streaming {
         let markers = text.match_indices("==").collect::<Vec<_>>();
         if markers.len() % 2 != 0 {
             &text[..markers.last().map_or(text.len(), |(index, _)| *index)]
@@ -88,13 +100,15 @@ fn render_ai_output(
             if markdown_heading(line).is_some() {
                 legacy_highlight_section = legacy_highlight_section_state(line);
             }
-            let content = if markdown {
+            let content = if let Some(focus) = explanation_focus {
                 (!line.trim().is_empty()).then(|| {
                     render_ai_markdown_line(
                         line,
                         in_core_section,
                         best_core_line == Some(index),
                         legacy_highlight_section,
+                        ElementId::from(format!("{id_prefix}-text-{generation}-{index}")),
+                        focus,
                     )
                 })?
             } else {
@@ -250,11 +264,43 @@ fn cached_chinese_explanation_matches_headword(markdown: &str, english_headword:
     false
 }
 
+fn explanation_plain_text(markdown: &str) -> String {
+    let mut output = String::new();
+    let mut paragraph_break = false;
+    for line in markdown.lines().map(str::trim) {
+        if line.is_empty() {
+            paragraph_break = true;
+            continue;
+        }
+        let heading = markdown_heading(line);
+        let item = line.strip_prefix("- ");
+        let content = heading.map(|(_, title)| title).or(item).unwrap_or(line);
+        let parsed = parse_inline_markdown(content, false);
+        if parsed.text.trim().is_empty() {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push('\n');
+            if paragraph_break || heading.is_some() {
+                output.push('\n');
+            }
+        }
+        if item.is_some() {
+            output.push_str("• ");
+        }
+        output.push_str(parsed.text.trim());
+        paragraph_break = false;
+    }
+    output
+}
+
 fn render_ai_markdown_line(
     line: &str,
     in_core_section: bool,
     paint_core_highlight: bool,
     legacy_highlight_section: Option<LegacyHighlightSection>,
+    id: ElementId,
+    focus: &FocusHandle,
 ) -> gpui::Div {
     let trimmed = line.trim();
     if let Some(heading) = trimmed.strip_prefix("### ") {
@@ -264,7 +310,7 @@ fn render_ai_markdown_line(
             .gap_2()
             .pt_1()
             .child(div().w(px(3.)).rounded_full().bg(gpui::rgb(0xe58b87)))
-            .child(styled_markdown_line(heading, 0x27364a, false, false, None));
+            .child(styled_markdown_line(heading, 0x27364a, false, false, None, id, focus));
     }
 
     if let Some(item) = trimmed.strip_prefix("- ") {
@@ -294,6 +340,8 @@ fn render_ai_markdown_line(
                         in_core_section,
                         paint_core_highlight,
                         legacy_highlight_section,
+                        id,
+                        focus,
                     )),
             );
     }
@@ -304,6 +352,8 @@ fn render_ai_markdown_line(
         in_core_section,
         paint_core_highlight,
         legacy_highlight_section,
+        id,
+        focus,
     ))
 }
 
@@ -920,6 +970,8 @@ fn styled_markdown_line(
     in_core_section: bool,
     paint_core_highlight: bool,
     legacy_highlight_section: Option<LegacyHighlightSection>,
+    id: ElementId,
+    focus: &FocusHandle,
 ) -> impl IntoElement {
     let mut parsed = parse_inline_markdown_with_legacy_fallback(
         markdown,
@@ -935,7 +987,7 @@ fn styled_markdown_line(
         .iter()
         .map(|(range, style)| (range.clone(), inline_highlight_style(*style)))
         .collect::<Vec<_>>();
-    let styled_text = StyledText::new(parsed.text).with_highlights(highlights);
+    let styled_text = dictionary_result_text(id, parsed.text, focus).highlights(highlights);
     let text_layout = styled_text.layout().clone();
     let highlight_background = (!parsed.core_ranges.is_empty()).then(|| {
         canvas(
@@ -1120,6 +1172,7 @@ fn inline_highlight_style(style: InlineMarkdownStyle) -> gpui::HighlightStyle {
 
 #[cfg(test)]
 mod inline_markdown_tests {
+    use super::explanation_plain_text;
     use super::{
         LegacyHighlightSection, cached_chinese_explanation_matches_headword, clear_core_run_styles,
         core_heading_state, dictionary_speech_text, inline_highlight_style, normalized_pos_label,
@@ -1129,6 +1182,35 @@ mod inline_markdown_tests {
 
     fn range_text<'a>(text: &'a str, range: &std::ops::Range<usize>) -> &'a str {
         &text[range.clone()]
+    }
+
+    #[test]
+    fn copies_explanation_as_plain_text_with_sections_and_paragraphs() {
+        let markdown = concat!(
+            "### **核心画面 / 一句话释义**\r\n",
+            "**==take off==** 表示飞机起飞。\r\n\r\n",
+            "也可表示==**脱下**==衣物。\r\n",
+            "### 常见搭配\r\n",
+            "- `take off your coat` 脱下外套\r\n",
+            "- **take off** 起飞\r\n",
+        );
+        let expected = concat!(
+            "核心画面 / 一句话释义\n",
+            "take off 表示飞机起飞。\n\n",
+            "也可表示脱下衣物。\n\n",
+            "常见搭配\n",
+            "• take off your coat 脱下外套\n",
+            "• take off 起飞",
+        );
+        assert_eq!(explanation_plain_text(markdown), expected);
+    }
+
+    #[test]
+    fn copies_long_explanation_without_truncating_the_last_paragraph() {
+        let body = "The plane took off. 飞机起飞了。".repeat(4096);
+        let markdown = format!("### 例句\n{body}\n\n**最后一段**");
+        let expected = format!("例句\n{body}\n\n最后一段");
+        assert_eq!(explanation_plain_text(&markdown), expected);
     }
 
     #[test]
@@ -2306,6 +2388,7 @@ struct MiniTrans {
     collapsed: bool,
     sidebar: sidebar::SidebarState,
     query: gpui::Entity<TextareaState>,
+    dictionary_result_focus: FocusHandle,
     prompt: gpui::Entity<TextareaState>,
     saved_prompt: String,
     prompt_dirty: bool,
@@ -2395,6 +2478,7 @@ struct MiniTrans {
     ai_request_cancelled: Option<Arc<AtomicBool>>,
     copied: bool,
     dictionary_copy_feedback: Option<gpui::Task<()>>,
+    explanation_copy_feedback: Option<gpui::Task<()>>,
     style: usize,
     pinned: bool,
     selection_toolbar: bool,
@@ -3406,6 +3490,7 @@ impl MiniTrans {
             self.reset_sentence_tool();
             self.cancel_ai_request();
             self.ai_generation = self.ai_generation.wrapping_add(1);
+            self.explanation_copy_feedback = None;
             self.ai_status.clear();
             self.ai_text.clear();
             self.ai_cache_hit = false;
@@ -3501,6 +3586,7 @@ impl MiniTrans {
         self.stop_speech();
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
+        self.explanation_copy_feedback = None;
         self.ai_status.clear();
         self.ai_text.clear();
         self.chinese_headword = None;
@@ -3682,6 +3768,28 @@ impl MiniTrans {
         .detach();
     }
 
+    fn copy_explanation(&mut self, cx: &mut Context<Self>) {
+        if self.sentence_mode || matches!(self.ai_status.as_str(), "请求中" | "流式输出中") {
+            return;
+        }
+        let text = explanation_plain_text(&self.ai_text);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1500));
+        self.explanation_copy_feedback = Some(cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.explanation_copy_feedback = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn submit_explanation(
         &mut self,
         force_refresh: bool,
@@ -3708,6 +3816,7 @@ impl MiniTrans {
         self.result_query = trimmed.to_string();
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
+        self.explanation_copy_feedback = None;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.ai_request_cancelled = Some(cancelled.clone());
         self.chinese_headword = None;
@@ -4679,7 +4788,7 @@ impl MiniTrans {
                         .child(div().text_sm().font_medium().child("示例译文"))
                         .child(div().font(font).text_size(size).child(render_ai_output(
                             "雨停后，街灯照亮了湿漉漉的石板路。\n她合上书，沿着河岸慢慢走回家。",
-                            false,
+                            None,
                             false,
                             "appearance-preview",
                             epoch,
@@ -5283,6 +5392,7 @@ impl MiniTrans {
         let (reading_font, reading_size) = reading_typography(appearance, cx);
         let ai_pending = matches!(self.ai_status.as_str(), "请求中" | "流式输出中");
         let has_ai_text = !self.ai_text.trim().is_empty();
+        let explanation_copied = self.explanation_copy_feedback.is_some();
         let show_loading = ai_pending && !has_ai_text;
         let loading = || {
             appearance_motion::loading(
@@ -5865,6 +5975,9 @@ impl MiniTrans {
                         }),
                 )
         };
+        let result_text = |id: &'static str, text: String| {
+            dictionary_result_text((id, self.ai_generation), text, &self.dictionary_result_focus)
+        };
         let results = div()
             .flex()
             .flex_col()
@@ -5910,7 +6023,7 @@ impl MiniTrans {
                                     .when(has_ai_text, |this| {
                                         this.child(render_ai_output(
                                             &self.ai_text,
-                                            false,
+                                            None,
                                             false,
                                             "translation",
                                             self.ai_generation,
@@ -6028,7 +6141,7 @@ impl MiniTrans {
                                                 .truncate()
                                                 .line_height((reading_size + px(4.)) * 1.24)
                                         })
-                                        .child(entry.word.clone()),
+                                        .child(result_text("dictionary-headword", entry.word.clone())),
                                 )
                                 .child(animate_speech_button(
                                     speech_button("read-word", speech_active)
@@ -6062,7 +6175,7 @@ impl MiniTrans {
                                             .text_size(reading_size)
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(gpui::rgb(0x64748b))
-                                            .child(format!("中文：{source}")),
+                                            .child(result_text("dictionary-source", format!("中文：{source}"))),
                                     )
                                 })
                                 .when(single_word && !has_definitions, |row| {
@@ -6087,7 +6200,7 @@ impl MiniTrans {
                                                         gpui_component::tooltip::Tooltip::new(tooltip.clone())
                                                             .build(window, cx)
                                                     })
-                                                    .child(meaning)
+                                                    .child(result_text("dictionary-short-meaning", meaning))
                                             }),
                                     )
                                 })
@@ -6106,7 +6219,7 @@ impl MiniTrans {
                                                     .line_height(reading_size * 1.24)
                                                     .text_color(gpui::rgb(0x44444a))
                                             })
-                                            .child(format!("英 /{phonetic}/")),
+                                            .child(result_text("dictionary-uk-phonetic", format!("英 /{phonetic}/"))),
                                     )
                                 })
                                 .when(!entry.us_phonetic.trim().is_empty(), |this| {
@@ -6116,7 +6229,7 @@ impl MiniTrans {
                                             .font(reading_font.clone())
                                             .text_size(reading_size)
                                             .text_color(gpui::rgb(0x94a3b8))
-                                            .child(format!("美 /{phonetic}/")),
+                                            .child(result_text("dictionary-us-phonetic", format!("美 /{phonetic}/"))),
                                     )
                                 }),
                         )
@@ -6124,7 +6237,7 @@ impl MiniTrans {
                             this.child(div().h(px(1.)).w_full().bg(gpui::rgb(0xe5e7eb)))
                         })
                         .when(has_definitions, |this| {
-                            let rows = definitions.into_iter().map(|(pos, meaning)| {
+                            let rows = definitions.into_iter().enumerate().map(|(index, (pos, meaning))| {
                                 div()
                                     .flex()
                                     .min_w(px(0.))
@@ -6140,10 +6253,18 @@ impl MiniTrans {
                                                 .flex_shrink_0()
                                                 .text_color(gpui::rgb(0x94a3b8))
                                                 .when(single_word, |label| label.italic())
-                                                .child(pos.clone()),
+                                                .child(dictionary_result_text(
+                                                    format!("dictionary-pos-{}-{index}", self.ai_generation),
+                                                    pos.clone(),
+                                                    &self.dictionary_result_focus,
+                                                )),
                                         )
                                     })
-                                    .child(div().flex_1().min_w(px(0.)).child(meaning))
+                                    .child(div().flex_1().min_w(px(0.)).child(dictionary_result_text(
+                                        format!("dictionary-definition-{}-{index}", self.ai_generation),
+                                        meaning,
+                                        &self.dictionary_result_focus,
+                                    )))
                             });
                             if single_word {
                                 this.child(
@@ -6168,7 +6289,7 @@ impl MiniTrans {
                                     .font(reading_font.clone())
                                     .text_size(reading_size)
                                     .text_color(gpui::rgb(0x334155))
-                                    .child(entry.translation.trim().to_string()),
+                                    .child(result_text("dictionary-translation", entry.translation.trim().to_string())),
                             )
                         })
                         .when(!word_forms.is_empty(), |this| {
@@ -6181,7 +6302,7 @@ impl MiniTrans {
                                     .when(single_word, |forms| {
                                         forms.mt(px(2.)).gap_x(px(20.)).gap_y(px(6.))
                                     })
-                                    .children(word_forms.into_iter().map(|form| {
+                                    .children(word_forms.into_iter().enumerate().map(|(index, form)| {
                                         let (label, value) = form.split_once(' ').unwrap_or((&form, ""));
                                         div()
                                             .flex()
@@ -6189,8 +6310,18 @@ impl MiniTrans {
                                             .when(single_word, |form| form.gap(px(6.)))
                                             .font(reading_font.clone())
                                             .text_size(reading_size)
-                                            .child(div().text_color(gpui::rgb(0x94a3b8)).child(label.to_string()))
-                                            .child(div().font_semibold().text_color(gpui::rgb(0x334155)).child(value.to_string()))
+                                            .child(div().text_color(gpui::rgb(0x94a3b8)).child(dictionary_result_text(
+                                                format!("dictionary-form-label-{}-{index}", self.ai_generation),
+                                                label.to_string(),
+                                                &self.dictionary_result_focus,
+                                            )))
+                                            .when(!value.is_empty(), |form| form.child(
+                                                div().font_semibold().text_color(gpui::rgb(0x334155)).child(dictionary_result_text(
+                                                    format!("dictionary-form-value-{}-{index}", self.ai_generation),
+                                                    value.to_string(),
+                                                    &self.dictionary_result_focus,
+                                                )),
+                                            ))
                                     })),
                             )
                         })
@@ -6266,13 +6397,13 @@ impl MiniTrans {
                                         div()
                                             .font_semibold()
                                             .text_color(gpui::rgb(0x1e293b))
-                                            .child("AI 深度讲解"),
+                                            .child(result_text("dictionary-explanation-title", "AI 深度讲解".into())),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(gpui::rgb(0x64748b))
-                                            .child("释义、搭配与语境辨析"),
+                                            .child(result_text("dictionary-explanation-subtitle", "释义、搭配与语境辨析".into())),
                                     ),
                             )
                             .child(
@@ -6293,6 +6424,27 @@ impl MiniTrans {
                                     .when(self.lookup_count >= 2, |this| {
                                         this.child(lookup_counts::badge(self.lookup_count))
                                     })
+                                    .child(
+                                        feedback_button("copy-ai-explanation")
+                                            .ghost()
+                                            .size(px(30.))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .icon(
+                                                Icon::new(if explanation_copied {
+                                                    gpui_kit_assets::IconName::CopyCheck
+                                                } else {
+                                                    gpui_kit_assets::IconName::Copy
+                                                })
+                                                .text_color(gpui::rgb(0x7b8492)),
+                                            )
+                                            .accessibility_label("复制完整讲解")
+                                            .tooltip(if explanation_copied { "已复制讲解" } else { "复制完整讲解" })
+                                            .disabled(ai_pending || !has_ai_text)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_explanation(cx);
+                                            })),
+                                    )
                                     .child(
                                         feedback_button("refresh-ai-explanation")
                                             .flex_shrink_0()
@@ -6346,7 +6498,7 @@ impl MiniTrans {
                             .when(has_ai_text, |this| {
                                 this.child(render_ai_output(
                                     &self.ai_text,
-                                    true,
+                                    Some(&self.dictionary_result_focus),
                                     self.ai_status == "流式输出中",
                                     "explanation",
                                     self.ai_generation,
@@ -6519,6 +6671,15 @@ impl MiniTrans {
                 ))
             })
             .when(self.result, |this| {
+                let results = if sentence_mode {
+                    results.into_any_element()
+                } else {
+                    results
+                        .id("dictionary-result-focus")
+                        .track_focus(&self.dictionary_result_focus)
+                        .contain_text_selection("dictionary-word-results")
+                        .into_any_element()
+                };
                 this.child(main_scroll::vertical(
                     "dictionary-results-scroll",
                     results,
@@ -6907,6 +7068,7 @@ fn main() {
                             collapsed: settings_store::load_sidebar_collapsed(),
                             sidebar: sidebar::SidebarState::new(cx),
                             query,
+                            dictionary_result_focus: cx.focus_handle(),
                             prompt,
                             saved_prompt,
                             prompt_dirty: false,
@@ -7114,6 +7276,7 @@ fn main() {
                             ai_request_cancelled: None,
                             copied: false,
                             dictionary_copy_feedback: None,
+                            explanation_copy_feedback: None,
                             style: 0,
                             pinned: false,
                             selection_toolbar: general.preferences.selection_toolbar,

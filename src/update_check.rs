@@ -348,13 +348,29 @@ fn note_lines(body: &str, version: &Version) -> Vec<NoteLine> {
 }
 
 fn release_summary(body: &str) -> String {
-    let mut chars = body
-        .split_whitespace()
-        .filter(|part| !matches!(*part, "-" | "*" | "+") && !part.chars().all(|c| c == '#'))
-        .flat_map(|part| std::iter::once(' ').chain(part.chars()))
-        .skip(1);
-    let mut summary: String = chars.by_ref().take(96).collect();
-    if chars.next().is_some() {
+    let mut summary = String::new();
+    for line in body.lines() {
+        let line = line.trim_start();
+        let heading = line.trim_start_matches('#');
+        let content = if heading.starts_with(char::is_whitespace) {
+            heading
+        } else if let Some(item) = line.strip_prefix(['-', '*', '+'])
+            && item.starts_with(char::is_whitespace)
+        {
+            item
+        } else {
+            line
+        };
+        let plain = content.replace("**", "").replace("__", "").replace('`', "");
+        for word in plain.split_whitespace() {
+            if !summary.is_empty() {
+                summary.push(' ');
+            }
+            summary.push_str(word);
+        }
+    }
+    if let Some((boundary, _)) = summary.char_indices().nth(96) {
+        summary.truncate(boundary);
         summary.push('…');
     }
     summary
@@ -363,6 +379,31 @@ fn release_summary(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_summary_cleans_markdown_and_keeps_inline_symbols() {
+        let body = concat!(
+            "  ### **🚀 更新**\r\n\n- __修复__   `#123`\n",
+            "  *\tMiniTrans-GPUI - 预览\n+ #007AFF C#\n-42 +1",
+        );
+        assert_eq!(
+            release_summary(body),
+            "🚀 更新 修复 #123 MiniTrans-GPUI - 预览 #007AFF C# -42 +1"
+        );
+    }
+
+    #[test]
+    fn release_summary_counts_characters_after_cleaning() {
+        let text = "新".repeat(95);
+        assert_eq!(
+            release_summary(&format!("## **{text}🚀**")),
+            format!("{text}🚀")
+        );
+        assert_eq!(
+            release_summary(&format!("- __{text}🚀__ 多余")),
+            format!("{text}🚀…")
+        );
+    }
 
     #[test]
     fn pages_until_ten_unique_stable_versions_and_keeps_empty_bodies() {
