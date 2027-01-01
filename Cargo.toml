@@ -24,6 +24,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 uuid = { version = "=1.30.0", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+gpui_renderer_d3d11 = "=0.3.0"
 raw-window-handle = "=0.6.2"
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
@@ -51,4 +52,5 @@ debug = 1
 [patch.crates-io]
 gpui-base = { path = "vendor/gpui-base" }
 gpui-component = { path = "vendor/gpui-component" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 

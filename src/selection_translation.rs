@@ -1,5 +1,6 @@
 use crate::{
     dictionary, explanation_cache, model_client,
+    query_routing::{self, QueryKind, QueryPlan},
     settings_store::{self, ApiSettings},
 };
 use sha2::{Digest, Sha256};
@@ -18,6 +19,7 @@ pub(crate) fn translate(
     target: &str,
     force_refresh: bool,
     cancelled: &AtomicBool,
+    on_routed: impl FnOnce(QueryKind),
     mut on_delta: impl FnMut(String),
 ) -> Result<TranslationResult, String> {
     let text = text.trim();
@@ -28,9 +30,21 @@ pub(crate) fn translate(
     let (target, label) = translation_target(target);
     let settings = settings_store::load(None)?.ok_or("请先保存翻译接口设置。")?;
     let endpoint = translation_endpoint(&settings)?;
-    let sentence = is_sentence_selection(text);
-    let chinese_word = !sentence && target == "en" && contains_han(text);
-    let prompt = if sentence {
+    let mut plan = query_routing::plan(text, false);
+    if plan == QueryPlan::Sentence
+        && query_routing::plan(text, true) == QueryPlan::Word
+        && dictionary::open_default()
+            .ok()
+            .and_then(|database| database.lookup(text).ok().flatten())
+            .is_some()
+    {
+        plan = QueryPlan::Word;
+    }
+    let kind = query_routing::resolve(plan, text, &settings, cancelled)?;
+    on_routed(kind);
+    let word_effects = kind.allows_word_effects();
+    let chinese_word = word_effects && target == "en" && query_routing::contains_han(text);
+    let prompt = if kind == QueryKind::Sentence {
         selection_sentence_prompt(label)
     } else if chinese_word {
         selection_chinese_word_prompt()
@@ -45,14 +59,8 @@ pub(crate) fn translate(
         };
         template.replace("{target_lang}", label)
     };
-    let (cache_key, cache_query) = translation_cache_key(
-        &settings,
-        endpoint.as_str(),
-        text,
-        target,
-        sentence,
-        &prompt,
-    );
+    let (cache_key, cache_query) =
+        translation_cache_key(&settings, endpoint.as_str(), text, target, kind, &prompt);
 
     if !force_refresh {
         if let Some(cached) = explanation_cache::cached_explanation(&cache_key)? {
@@ -62,7 +70,8 @@ pub(crate) fn translate(
                 cached: true,
             });
         }
-        if target == "zh-CN" && !sentence && text.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        if target == "zh-CN" && word_effects && text.bytes().all(|byte| byte.is_ascii_alphabetic())
+        {
             if let Some(card) = cached_dictionary_word_card(&settings, endpoint.as_str(), text)? {
                 check_cancelled(cancelled)?;
                 let _ = explanation_cache::save_explanation(&cache_key, &cache_query, &card);
@@ -157,67 +166,6 @@ fn selection_target_word_prompt(target_language: &str) -> String {
     )
 }
 
-fn contains_han(text: &str) -> bool {
-    text.chars()
-        .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
-}
-
-// App.tsx used this classification when dispatching a selection translation.
-fn is_sentence_selection(text: &str) -> bool {
-    let han = text
-        .chars()
-        .filter(|ch| matches!(*ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
-        .count();
-    if han >= 8 || (han >= 4 && text.contains(['，', '。', '！', '？', '；', '：', '、'])) {
-        return true;
-    }
-    if text.contains(['.', '!', '?', '。', '！', '？', '；'])
-        && text
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .take(2)
-            .count()
-            == 2
-    {
-        return true;
-    }
-    let normalized = text
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if matches!(
-        normalized.as_str(),
-        "a lot of"
-            | "as well as"
-            | "according to"
-            | "because of"
-            | "by the way"
-            | "in front of"
-            | "look forward to"
-            | "once upon a time"
-            | "out of date"
-            | "take care of"
-            | "the day before"
-    ) {
-        return false;
-    }
-    let mut words = 0;
-    let mut previous_letter = false;
-    let mut chars = normalized.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch.is_ascii_lowercase() {
-            words += usize::from(!previous_letter);
-            previous_letter = true;
-        } else {
-            previous_letter = previous_letter
-                && matches!(ch, '\'' | '’' | '-')
-                && chars.peek().is_some_and(char::is_ascii_lowercase);
-        }
-    }
-    words >= 3
-}
-
 fn translation_endpoint(settings: &ApiSettings) -> Result<reqwest::Url, String> {
     if settings.mode == "youdao" {
         return reqwest::Url::parse("https://openapi.youdao.com/api")
@@ -269,7 +217,7 @@ fn translation_cache_key(
     endpoint: &str,
     text: &str,
     target: &str,
-    sentence: bool,
+    kind: QueryKind,
     prompt: &str,
 ) -> (String, String) {
     let provider = match settings.mode.as_str() {
@@ -280,7 +228,10 @@ fn translation_cache_key(
         "youdao" => "Youdao",
         _ => &settings.mode,
     };
-    let mode = if sentence { "sentence" } else { "general" };
+    let mode = match kind {
+        QueryKind::Word => "general",
+        QueryKind::Sentence => "sentence",
+    };
     let model = settings.model.trim();
     let model_hash = Sha256::digest(format!("{provider}\0{model}"));
     let mut digest = Sha256::new();
@@ -293,6 +244,27 @@ fn translation_cache_key(
         ),
         format!("translate:auto:{target}:{mode}:{model}:{text}"),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn selection_sentence_cache_cannot_use_the_word_cache_key() {
+    let settings = ApiSettings {
+        mode: "openai-chat".to_owned(),
+        host: String::new(),
+        path: String::new(),
+        model: String::new(),
+        reasoning_enabled: false,
+        models: Vec::new(),
+    };
+    let text = char::from_u32(0x4E00).unwrap().to_string().repeat(3);
+    let cache_key = |kind| translation_cache_key(&settings, "", &text, "en", kind, "");
+    let (word_key, word_query) = cache_key(QueryKind::Word);
+    let (sentence_key, sentence_query) = cache_key(QueryKind::Sentence);
+    assert_ne!(sentence_key, word_key);
+    assert_ne!(sentence_query, word_query);
+    assert!(word_key.starts_with("translate:v3:auto:en:general:"));
+    assert!(sentence_key.starts_with("translate:v3:auto:en:sentence:"));
 }
 
 fn cached_dictionary_word_card(
@@ -420,6 +392,21 @@ fn structured_dictionary_word_card(
         }
     }
     Some(output)
+}
+
+pub(crate) fn translate_youdao_sentence(
+    settings: &ApiSettings,
+    text: &str,
+    target: &str,
+    credential: &str,
+) -> Result<String, String> {
+    translate_youdao(
+        translation_endpoint(settings)?,
+        &settings.model,
+        credential,
+        text,
+        translation_target(target).0,
+    )
 }
 
 fn translate_youdao(

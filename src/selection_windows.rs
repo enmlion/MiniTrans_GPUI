@@ -60,7 +60,9 @@ mod windows {
     };
 
     use crate::{
-        MiniTrans, appearance_motion, lookup_counts, reading_typography,
+        MiniTrans, appearance_motion, lookup_counts,
+        query_routing::{QueryKind, contains_han},
+        reading_typography,
         selection::{self, SelectionEvent},
         selection_translation::{self, TranslationResult},
         settings_store::AppearancePreferences,
@@ -466,7 +468,7 @@ mod windows {
         manual_language: bool,
         appearance: AppearancePreferences,
         selected: Option<Selection>,
-        sentence_selection: bool,
+        query_kind: Option<QueryKind>,
         lookup_generation: u64,
         lookup_count: Option<u32>,
         visible: Rc<Cell<bool>>,
@@ -487,6 +489,7 @@ mod windows {
     }
 
     enum TranslationEvent {
+        Routed(QueryKind),
         Delta(String),
         Done(Result<TranslationResult, String>),
     }
@@ -555,7 +558,7 @@ mod windows {
                 manual_language: false,
                 appearance: AppearancePreferences::default(),
                 selected: None,
-                sentence_selection: false,
+                query_kind: None,
                 lookup_generation: 0,
                 lookup_count: None,
                 visible: Rc::new(Cell::new(false)),
@@ -590,7 +593,6 @@ mod windows {
             }
             let anchor = selected.anchor;
             self.source_scroll.set_offset(point(px(0.), px(0.)));
-            self.sentence_selection = is_popup_sentence(&selected.text);
             // A refresh or language change keeps the same selection.
             self.lookup_generation = self.lookup_generation.wrapping_add(1);
             self.lookup_count = None;
@@ -625,6 +627,7 @@ mod windows {
             }
             self.cancel_request();
             self.selected = None;
+            self.query_kind = None;
             self.result_selection = TranslationSelection::default();
             let visible = self.visible.clone();
             with_native_window(window, cx, move |hwnd| {
@@ -655,6 +658,7 @@ mod windows {
             self.request = Some(cancelled.clone());
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
+            self.query_kind = None;
             self.error = None;
             self.translation.clear();
             self.result_text = TranslationText::default();
@@ -674,6 +678,9 @@ mod windows {
                         target,
                         force,
                         &cancelled,
+                        |kind| {
+                            let _ = send.send(TranslationEvent::Routed(kind));
+                        },
                         |delta| {
                             if !cancelled.load(Ordering::Acquire) {
                                 let _ = send.send(TranslationEvent::Delta(delta));
@@ -692,6 +699,10 @@ mod windows {
                                 return false;
                             }
                             let keep_receiving = match event {
+                                TranslationEvent::Routed(kind) => {
+                                    view.query_kind = Some(kind);
+                                    true
+                                }
                                 TranslationEvent::Delta(delta) => {
                                     view.translation.push_str(&delta);
                                     view.update_result_text();
@@ -704,13 +715,13 @@ mod windows {
                                             view.translation = result.text;
                                             view.update_result_text();
                                             view.cached = result.cached;
+                                            view.record_lookup(cx);
                                         }
                                         Err(error) => view.error = Some(error),
                                     }
                                     false
                                 }
                             };
-                            view.record_lookup(cx);
                             cx.notify();
                             keep_receiving
                         })
@@ -724,7 +735,7 @@ mod windows {
         }
 
         fn record_lookup(&mut self, cx: &mut Context<Self>) {
-            if self.sentence_selection
+            if !self.query_kind.is_some_and(QueryKind::allows_word_effects)
                 || self.lookup_count.is_some()
                 || self.error.is_some()
                 || !self.result_text.plain.chars().any(char::is_alphanumeric)
@@ -734,7 +745,7 @@ mod windows {
             let Some(selection) = &self.selected else {
                 return;
             };
-            // Reserve this lookup before the next streaming delta can arrive.
+            // Reserve this selection's count across refreshes and target changes.
             self.lookup_count = Some(0);
             let generation = self.lookup_generation;
             let task = lookup_counts::record(&selection.text, cx);
@@ -793,14 +804,14 @@ mod windows {
         }
 
         fn update_result_text(&mut self) {
-            let text = if self.sentence_selection {
-                TranslationText::from_sentence(&self.translation)
-            } else {
+            let text = if self.query_kind.is_some_and(QueryKind::allows_word_effects) {
                 let chinese_word = self
                     .selected
                     .as_ref()
                     .is_some_and(|selection| contains_han(&selection.text));
                 TranslationText::from_word_markdown(&self.translation, chinese_word)
+            } else {
+                TranslationText::from_sentence(&self.translation)
             };
             let end = self.result_selection.range().end;
             if text.plain.get(..end) != self.result_text.plain.get(..end) {
@@ -845,11 +856,7 @@ mod windows {
             cx.stop_propagation();
         }
 
-        fn render_result(
-            &self,
-            line_height: Pixels,
-            cx: &mut Context<Self>,
-        ) -> gpui::AnyElement {
+        fn render_result(&self, line_height: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
             let selection = self.result_selection.range();
             let mut content = div()
                 .relative()
@@ -861,8 +868,9 @@ mod windows {
                 .track_focus(&self.result_focus)
                 .on_key_down(cx.listener(Self::result_shortcuts));
             let mut layouts = Vec::with_capacity(self.result_text.lines.len());
+            let sentence = !self.query_kind.is_some_and(QueryKind::allows_word_effects);
             for line in &self.result_text.lines {
-                let (element, layout) = line.render(line_height, &selection, self.sentence_selection);
+                let (element, layout) = line.render(line_height, &selection, sentence);
                 content = content.child(element);
                 layouts.push(layout);
             }
@@ -957,8 +965,9 @@ mod windows {
                 .as_ref()
                 .map(|item| item.text.clone())
                 .unwrap_or_default();
-            let sentence_selection = self.sentence_selection;
-            let chinese_word = !sentence_selection && contains_han(&source);
+            let word_selection = self.query_kind.is_some_and(QueryKind::allows_word_effects);
+            let sentence_selection = !word_selection;
+            let chinese_word = word_selection && contains_han(&source);
             let main_view = self.main_view.read(cx);
             let speech_active = main_view.selection_speech_active(&source);
             let speech_playing = speech_active && main_view.speech_playing();
@@ -1080,12 +1089,12 @@ mod windows {
                         } else {
                             0x1d1d1f
                         }))
-                        .when(!sentence_selection && !chinese_word, |word| {
+                        .when(word_selection && !chinese_word, |word| {
                             word.font_weight(gpui::FontWeight::SEMIBOLD)
                         })
                         .child(source),
                 )
-                .when(!sentence_selection, |row| {
+                .when(word_selection, |row| {
                     row.when_some(self.result_text.part_of_speech.clone(), |row, pos| {
                         row.w_full().min_w_0().child(
                             div()
@@ -1253,8 +1262,11 @@ mod windows {
                                     .child("已缓存"),
                             )
                         })
-                        .when_some(self.lookup_count.filter(|&count| count >= 2), |row, count| {
-                            row.child(lookup_counts::badge(count))
+                        .when(word_selection, |row| {
+                            row.when_some(
+                                self.lookup_count.filter(|&count| count >= 2),
+                                |row, count| row.child(lookup_counts::badge(count)),
+                            )
                         }),
                 )
                 .child(
@@ -1322,70 +1334,6 @@ mod windows {
                 .child(result_row)
                 .child(footer)
         }
-    }
-
-    fn contains_han(source: &str) -> bool {
-        source
-            .chars()
-            .any(|ch| matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
-    }
-
-    // Keep the display mode aligned with selection_translation::is_sentence_selection.
-    fn is_popup_sentence(source: &str) -> bool {
-        let han_count = source
-            .chars()
-            .filter(|ch| matches!(*ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff))
-            .count();
-        if han_count >= 8
-            || (han_count >= 4 && source.contains(['，', '。', '！', '？', '；', '：', '、']))
-        {
-            return true;
-        }
-        if source.contains(['.', '!', '?', '。', '！', '？', '；'])
-            && source
-                .split(|ch: char| !ch.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .take(2)
-                .count()
-                == 2
-        {
-            return true;
-        }
-        let normalized = source
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if matches!(
-            normalized.as_str(),
-            "a lot of"
-                | "as well as"
-                | "according to"
-                | "because of"
-                | "by the way"
-                | "in front of"
-                | "look forward to"
-                | "once upon a time"
-                | "out of date"
-                | "take care of"
-                | "the day before"
-        ) {
-            return false;
-        }
-        let mut words = 0;
-        let mut previous_letter = false;
-        let mut chars = normalized.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch.is_ascii_lowercase() {
-                words += usize::from(!previous_letter);
-                previous_letter = true;
-            } else {
-                previous_letter = previous_letter
-                    && matches!(ch, '\'' | '’' | '-')
-                    && chars.peek().is_some_and(char::is_ascii_lowercase);
-            }
-        }
-        words >= 3
     }
 
     fn nonempty_text(line: &str) -> Option<String> {
@@ -1725,8 +1673,6 @@ mod windows {
     #[cfg(test)]
     #[test]
     fn sentence_preserves_dictionary_labels_and_selection_offsets() {
-        assert!(is_popup_sentence("I love you"));
-        assert!(!is_popup_sentence("look  forward to"));
         let text = "词性：名词。\r\n\r\n  1. 音标：示例\n**例句**：中文";
         let sentence = TranslationText::from_sentence(text);
         assert_eq!(sentence.plain, text);

@@ -5,11 +5,16 @@ use gpui::{
     div, point, prelude::*, px, relative, rgb, rgba,
 };
 use gpui_component::{
-    Disableable, Icon, Sizable, StyledExt, button::ButtonVariants, input::Textarea, select::Select,
+    Disableable, Icon, Sizable, StyledExt,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    input::Textarea,
+    select::Select,
 };
 use gpui_kit_assets::IconName;
 
-use crate::{MiniTrans, SpeechSource, fading_icon, feedback_button, speech_wave};
+use crate::{
+    MiniTrans, SpeechSource, fading_icon, feedback_button, has_chinese_characters, speech_wave,
+};
 
 const EDGE: f32 = 14.;
 const SELECT_WIDTH: f32 = 116.;
@@ -180,7 +185,11 @@ impl ComposerLayout {
 
 impl MiniTrans {
     fn composer_speech_text<'a>(&'a self, query: &'a str, cx: &Context<Self>) -> &'a str {
-        if self.result && self.translation_only_mode && query.trim() == self.result_query {
+        if self.result
+            && self.sentence_mode()
+            && query.trim() == self.result_query
+            && has_chinese_characters(&self.result_query)
+        {
             self.sentence_speech_text(cx)
         } else {
             query.trim()
@@ -297,8 +306,14 @@ impl MiniTrans {
                         this.clear_query_with_feedback(window, cx);
                     })),
             );
-        let translate_action = feedback_button("translate")
-            .primary()
+        let translate_action = Button::new("translate")
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(rgb(0x007aff).into())
+                    .foreground(rgb(0xffffff).into())
+                    .hover(rgb(0x0066d6).into())
+                    .active(rgb(0x005ecb).into()),
+            )
             .flex_shrink_0()
             .accessibility_label("翻译")
             .child(div().text_size(px(13.)).font_semibold().child("翻译"))
@@ -307,15 +322,10 @@ impl MiniTrans {
             .rounded(px(11.))
             .disabled(button_disabled)
             .when(button_disabled, |button| {
-                button
-                    .bg(gpui::rgb(0xf1f5f9))
-                    .text_color(gpui::rgb(0x94a3b8))
+                button.bg(rgb(0xf1f5f9)).text_color(rgb(0x94a3b8))
             })
-            .when(!button_disabled, |button| {
-                button
-                    .bg(gpui::rgb(0x2563eb))
-                    .text_color(gpui::rgb(0xffffff))
-            })
+            // Custom variants tint their resting fill. Use the accent at full opacity here.
+            .when(!button_disabled, |button| button.bg(rgb(0x007aff)))
             .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
 
         // Only the icon group travels. The primary button stays against the right edge.

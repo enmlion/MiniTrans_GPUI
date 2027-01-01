@@ -14,6 +14,7 @@ use gpui_component::{
     select::{SearchableVec, Select, SelectEvent, SelectState},
     switch::Switch,
 };
+use query_routing::{QueryKind, QueryPlan, contains_han as has_chinese_characters};
 use sentence_tools::{SentenceToolKind, SentenceToolResult};
 use settings_store::{
     AppearancePreferences, FONT_FAMILY_OPTIONS, FONT_SIZE_OPTIONS, LOADING_OPTIONS, MOTION_OPTIONS,
@@ -40,7 +41,10 @@ mod lookup_counts;
 mod main_scroll;
 #[cfg(target_os = "windows")]
 mod main_window_icon;
+mod mini_mode;
+mod mini_window;
 mod model_client;
+mod query_routing;
 mod selection;
 mod selection_translation;
 mod selection_windows;
@@ -265,6 +269,41 @@ fn cached_chinese_explanation_matches_headword(markdown: &str, english_headword:
         }
     }
     false
+}
+
+fn cached_dictionary_core(markdown: &str) -> Option<String> {
+    let mut in_core_section = false;
+    for line in markdown.lines() {
+        if let Some(is_core_heading) = core_heading_state(line) {
+            in_core_section = is_core_heading;
+        } else if in_core_section {
+            let mut parsed = ParsedInlineMarkdown::default();
+            parse_inline_markdown_into(line, InlineMarkdownStyle::default(), true, &mut parsed);
+            if let Some(range) = parsed.core_ranges.first() {
+                return Some(parsed.text[range.clone()].trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn cached_chinese_basic_headword(markdown: &str) -> Option<dictionary::ChineseHeadwordLookup> {
+    let word = cached_dictionary_core(markdown)?;
+    if !word.bytes().any(|byte| byte.is_ascii_alphabetic())
+        || !word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'\'' | b' '))
+    {
+        return None;
+    }
+    Some(dictionary::ChineseHeadwordLookup {
+        word,
+        short_def: String::new(),
+        uk_phonetic: String::new(),
+        us_phonetic: String::new(),
+        definitions: Vec::new(),
+        word_forms: Vec::new(),
+    })
 }
 
 fn explanation_plain_text(markdown: &str) -> String {
@@ -1797,20 +1836,6 @@ fn paint_core_highlights(
     }
 }
 
-const FIXED_DICTIONARY_PHRASES: &[&str] = &[
-    "a lot of",
-    "as well as",
-    "according to",
-    "because of",
-    "by the way",
-    "in front of",
-    "look forward to",
-    "once upon a time",
-    "out of date",
-    "take care of",
-    "the day before",
-];
-
 fn word_headword_meaning(pos_metadata: &str, translation: &str) -> String {
     // Match the legacy ECDICT shortDef selection before applying visual truncation.
     let Some(meaning) = translation
@@ -1916,17 +1941,120 @@ fn explanation_pos_definitions(markdown: &str) -> Vec<(&'static str, String)> {
     definitions
 }
 
-fn is_long_text_query(text: &str) -> bool {
-    text.chars()
-        .any(|character| ".!?;。！？\n".contains(character))
-        || text.chars().count() >= 24
-        || text.split_whitespace().count() >= 7
+fn single_line(value: &str) -> String {
+    value.lines().collect::<Vec<_>>().join(" ")
 }
 
-fn has_chinese_characters(text: &str) -> bool {
-    text.chars().any(
-        |character| matches!(character as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff),
-    )
+fn submitted_query<'a>(main: &'a str, mini: Option<&'a str>) -> &'a str {
+    // The single-line view can show a multiline draft inherited from the main window.
+    mini.filter(|draft| *draft != single_line(main)).unwrap_or(main)
+}
+
+#[cfg(test)]
+mod shared_submit_tests {
+    use super::{single_line, submitted_query};
+    use crate::query_routing::{QueryKind, QueryPlan, plan};
+
+    #[test]
+    fn main_and_mini_route_an_inherited_multiline_query_as_a_sentence() {
+        let han = char::from_u32(0x4e00).unwrap();
+        let source = format!("{han}\n{han}");
+        let mini = single_line(&source);
+        for input in [None, Some(mini.as_str())] {
+            let text = submitted_query(&source, input);
+            assert_eq!(text, source);
+            let route = plan(text, false);
+            assert_eq!(route, QueryPlan::Sentence);
+            assert!(!route.known_kind().is_some_and(QueryKind::allows_word_effects));
+        }
+    }
+
+    #[test]
+    fn editing_the_mini_draft_uses_the_same_route_as_direct_input() {
+        let han = char::from_u32(0x4e00).unwrap();
+        let mini = han.to_string().repeat(4);
+        let source = format!("{han}\n{han}");
+        let main_text = submitted_query(&mini, None);
+        let mini_text = submitted_query(&source, Some(&mini));
+        assert_eq!(main_text, mini_text);
+        for text in [main_text, mini_text] {
+            let route = plan(text, false);
+            assert_eq!(route, QueryPlan::Classify);
+            assert!(!route.known_kind().is_some_and(QueryKind::allows_word_effects));
+        }
+    }
+}
+
+fn query_in_progress_status(kind: Option<QueryKind>, mini_mode: bool) -> &'static str {
+    match kind {
+        None => "正在判断词句…",
+        Some(QueryKind::Sentence) => "正在翻译…",
+        Some(QueryKind::Word) if mini_mode => "正在查词…",
+        Some(QueryKind::Word) => "正在请求 AI 讲解…",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentenceCardBody {
+    Translating,
+    Translation,
+    Status,
+}
+
+fn sentence_card_body(
+    kind: Option<QueryKind>,
+    pending: bool,
+    has_translation: bool,
+) -> Option<SentenceCardBody> {
+    match kind {
+        Some(QueryKind::Word) => None,
+        Some(QueryKind::Sentence) if has_translation => Some(SentenceCardBody::Translation),
+        _ if pending => Some(SentenceCardBody::Translating),
+        _ => Some(SentenceCardBody::Status),
+    }
+}
+
+fn should_auto_pronounce(
+    kind: Option<QueryKind>,
+    requested_generation: Option<u64>,
+    result_generation: u64,
+) -> bool {
+    kind == Some(QueryKind::Word) && requested_generation == Some(result_generation)
+}
+
+#[cfg(test)]
+mod sentence_result_tests {
+    use super::{QueryKind, SentenceCardBody, sentence_card_body, should_auto_pronounce};
+
+    #[test]
+    fn classification_and_sentence_loading_share_the_translation_skeleton() {
+        let sentence = Some(QueryKind::Sentence);
+        for (kind, pending, has_translation, expected) in [
+            (None, true, false, Some(SentenceCardBody::Translating)),
+            (None, true, true, Some(SentenceCardBody::Translating)),
+            (sentence, true, false, Some(SentenceCardBody::Translating)),
+            (sentence, true, true, Some(SentenceCardBody::Translation)),
+            (sentence, false, false, Some(SentenceCardBody::Status)),
+            (Some(QueryKind::Word), true, false, None),
+        ] {
+            assert_eq!(sentence_card_body(kind, pending, has_translation), expected);
+        }
+    }
+
+    #[test]
+    fn only_the_requested_word_result_can_auto_pronounce() {
+        let generation = 42;
+        let word = Some(QueryKind::Word);
+        for (kind, requested, expected) in [
+            (None, Some(generation), false),
+            (Some(QueryKind::Sentence), Some(generation), false),
+            (word, None, false),
+            (word, Some(generation - 1), false),
+            (word, Some(generation), true),
+        ] {
+            assert_eq!(should_auto_pronounce(kind, requested, generation), expected);
+        }
+    }
 }
 
 fn translation_target_language(
@@ -1992,83 +2120,6 @@ fn normalized_pos_label(pos: &str) -> String {
         "数词" => "num.".to_string(),
         pos => pos.to_string(),
     }
-}
-
-fn has_chinese_sentence_syntax(text: &str) -> bool {
-    let normalized = text.split_whitespace().collect::<String>();
-    let han_count = normalized.chars().filter(|character| matches!(*character as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)).count();
-    if han_count < 3 {
-        return false;
-    }
-    let has_subject = [
-        "我", "你", "他", "她", "它", "咱", "咱们", "我们", "你们", "他们", "她们", "它们",
-    ]
-    .iter()
-    .any(|subject| normalized.starts_with(subject));
-    let has_predicate = [
-        "没有", "不会", "不能", "不是", "不想", "不要", "没", "不", "是", "有", "在", "会", "能",
-        "要", "想", "喜欢", "爱", "吃", "喝", "去", "来", "做", "觉得", "知道", "看到", "听到",
-        "读", "写", "工作", "学习", "很好", "不错", "吗", "呢", "吧",
-    ]
-    .iter()
-    .any(|predicate| normalized.contains(predicate));
-    (has_subject && has_predicate)
-        || (han_count >= 5
-            && [
-                "没有", "不会", "不能", "不是", "不想", "正在", "已经", "曾经", "将要", "需要",
-                "喜欢", "觉得", "知道", "看到", "听到", "想要", "吃饭", "喝水", "下雨", "上班",
-                "完成", "开始", "到了", "了吗", "过了",
-            ]
-            .iter()
-            .any(|predicate| normalized.contains(predicate)))
-}
-
-fn has_english_sentence_syntax(text: &str) -> bool {
-    let normalized = text.trim().to_ascii_lowercase();
-    let words = normalized
-        .split(|character: char| !character.is_ascii_alphabetic() && character != '\'')
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>();
-    let first = words.first().copied().unwrap_or_default();
-    let subject = ["i", "you", "he", "she", "we", "they", "it"].contains(&first);
-    let verbs = [
-        "am", "is", "are", "was", "were", "do", "does", "did", "don't", "doesn't", "didn't",
-        "like", "likes", "love", "loves", "hate", "hates", "want", "wants", "need", "needs",
-        "have", "has", "can", "could", "will", "would", "should", "go", "goes", "went", "feel",
-        "feels", "know", "knows", "think", "thinks", "see", "sees", "make", "makes", "give",
-        "gives",
-    ];
-    let verb = words.iter().any(|word| verbs.contains(word));
-    let interrogative = ["what", "where", "when", "why", "who", "how"].contains(&first)
-        && words.iter().any(|word| {
-            [
-                "am", "is", "are", "was", "were", "do", "does", "did", "can", "could", "will",
-                "would", "have", "has",
-            ]
-            .contains(word)
-        });
-    (subject && verb) || interrogative
-}
-
-fn is_sentence_candidate(text: &str) -> bool {
-    let normalized = text
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let words = normalized
-        .split(|character: char| {
-            !character.is_ascii_alphabetic()
-                && character != '\''
-                && character != '’'
-                && character != '-'
-        })
-        .filter(|word| !word.is_empty())
-        .count();
-    has_chinese_sentence_syntax(&normalized)
-        || has_english_sentence_syntax(&normalized)
-        || (words >= 3 && !FIXED_DICTIONARY_PHRASES.contains(&normalized.as_str()))
 }
 
 const PAGES: [&str; 7] = [
@@ -2391,6 +2442,7 @@ struct MiniTrans {
     collapsed: bool,
     sidebar: sidebar::SidebarState,
     query: gpui::Entity<TextareaState>,
+    mini_mode: Option<gpui::Entity<InputState>>,
     dictionary_result_focus: FocusHandle,
     prompt: gpui::Entity<TextareaState>,
     saved_prompt: String,
@@ -2470,8 +2522,7 @@ struct MiniTrans {
     result_query: String,
     counted_generation: Option<u64>,
     lookup_count: u32,
-    sentence_mode: bool,
-    translation_only_mode: bool,
+    result_kind: Option<QueryKind>,
     sentence_tool_panel: Option<SentenceToolPanel>,
     sentence_tool_copy_feedback: Option<gpui::Task<()>>,
     correction: Option<expression_correction::ExpressionCorrection>,
@@ -2486,6 +2537,7 @@ struct MiniTrans {
     copied: bool,
     dictionary_copy_feedback: Option<gpui::Task<()>>,
     explanation_copy_feedback: Option<gpui::Task<()>>,
+    sentence_copy_feedback: Option<gpui::Task<()>>,
     style: usize,
     pinned: bool,
     selection_toolbar: bool,
@@ -2510,6 +2562,7 @@ enum DictionaryJob {
 }
 
 enum AiStreamEvent {
+    Routed(QueryKind),
     ChineseHeadword(dictionary::ChineseHeadwordLookup),
     Delta(String),
     Cached(String),
@@ -2548,6 +2601,34 @@ impl From<dictionary::WordEntry> for DictionaryCardEntry {
 }
 
 impl DictionaryCardEntry {
+    fn definitions(&self, explanation: &str) -> Vec<(String, String)> {
+        let mut definitions = self
+            .definitions
+            .clone()
+            .unwrap_or_else(|| dictionary::format_definitions(&self.pos, &self.translation))
+            .into_iter()
+            .map(|(pos, meaning)| (normalized_pos_label(&pos), meaning))
+            .collect::<Vec<_>>();
+        if self.word.split_whitespace().count() == 1 && definitions.is_empty() {
+            definitions = explanation_pos_definitions(explanation)
+                .into_iter()
+                .map(|(pos, meaning)| (pos.to_string(), meaning))
+                .collect();
+        }
+        if definitions.is_empty()
+            && let Some(short_definition) = &self.short_definition
+        {
+            definitions.push((String::new(), short_definition.clone()));
+        }
+        definitions
+    }
+
+    fn word_forms(&self) -> Vec<String> {
+        self.word_forms
+            .clone()
+            .unwrap_or_else(|| dictionary::format_exchange_items(&self.exchange))
+    }
+
     fn from_chinese_lookup(
         entry: dictionary::ChineseHeadwordLookup,
         source_chinese: String,
@@ -2602,6 +2683,14 @@ impl Drop for MiniTrans {
 }
 
 impl MiniTrans {
+    fn sentence_mode(&self) -> bool {
+        self.result_kind == Some(QueryKind::Sentence)
+    }
+
+    fn word_effects_allowed(&self) -> bool {
+        self.result_kind.is_some_and(QueryKind::allows_word_effects)
+    }
+
     fn cancel_ai_request(&mut self) {
         if let Some(cancelled) = self.ai_request_cancelled.take() {
             cancelled.store(true, Ordering::Release);
@@ -2857,7 +2946,7 @@ impl MiniTrans {
     }
 
     fn speech_sentence_generation(&self, source: SpeechSource) -> Option<u64> {
-        (source == SpeechSource::Dictionary && self.sentence_mode).then_some(self.ai_generation)
+        (source == SpeechSource::Dictionary && self.sentence_mode()).then_some(self.ai_generation)
     }
 
     fn speech_active(&self, text: &str, source: SpeechSource) -> bool {
@@ -3494,6 +3583,9 @@ impl MiniTrans {
         self.clear_pending_speech();
         self.query
             .update(cx, |query, cx| query.set_value(value, window, cx));
+        if let Some(input) = &self.mini_mode {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
         if value.trim().is_empty() {
             self.reset_search();
         } else {
@@ -3502,10 +3594,12 @@ impl MiniTrans {
             self.cancel_ai_request();
             self.ai_generation = self.ai_generation.wrapping_add(1);
             self.explanation_copy_feedback = None;
+            self.sentence_copy_feedback = None;
             self.ai_status.clear();
             self.ai_text.clear();
             self.ai_cache_hit = false;
             self.set_dictionary_result_state(false);
+            self.result_kind = None;
             self.result_query.clear();
             self.status.clear();
         }
@@ -3598,13 +3692,13 @@ impl MiniTrans {
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
         self.explanation_copy_feedback = None;
+        self.sentence_copy_feedback = None;
         self.ai_status.clear();
         self.ai_text.clear();
         self.chinese_headword = None;
         self.ai_cache_hit = false;
         self.set_dictionary_result_state(false);
-        self.sentence_mode = false;
-        self.translation_only_mode = false;
+        self.result_kind = None;
         self.reset_sentence_tool();
         self.reset_correction();
         self.result_query.clear();
@@ -3617,6 +3711,12 @@ impl MiniTrans {
     fn submit(&mut self, cx: &mut Context<Self>) {
         self.close_sentence_tool(cx);
         self.submit_explanation(false, true, cx);
+    }
+
+    fn submit_mini(&mut self, cx: &mut Context<Self>) {
+        if self.mini_mode.is_some() {
+            self.submit(cx);
+        }
     }
 
     fn reset_correction(&mut self) {
@@ -3670,7 +3770,7 @@ impl MiniTrans {
     }
 
     fn toggle_sentence_tool(&mut self, kind: SentenceToolKind, cx: &mut Context<Self>) {
-        if !self.result || !self.sentence_mode || self.result_query.is_empty() {
+        if !self.result || !self.sentence_mode() || self.result_query.is_empty() {
             return;
         }
         if self.sentence_tool_panel.as_ref().is_some_and(|panel| {
@@ -3763,7 +3863,9 @@ impl MiniTrans {
     }
 
     fn pronounce_result(&mut self, generation: u64, text: String, cx: &mut Context<Self>) {
-        if self.page == 0 && self.auto_speech_generation == Some(generation) {
+        if self.page == 0
+            && should_auto_pronounce(self.result_kind, self.auto_speech_generation, generation)
+        {
             self.auto_speech_generation = None;
             if self.speech.is_none() {
                 self.play_speech(text, SpeechSource::Dictionary, cx);
@@ -3771,20 +3873,15 @@ impl MiniTrans {
         }
     }
 
-    fn pronounce_translated_result(
-        &mut self,
-        generation: u64,
-        english_translation: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn pronounce_dictionary_explanation(&mut self, generation: u64, cx: &mut Context<Self>) {
         if self.ai_text.trim().is_empty() {
             return;
         }
         let text = dictionary_speech_text(
             &self.result_query,
             &self.ai_text,
-            english_translation,
-            self.sentence_mode,
+            false,
+            false,
             self.chinese_headword
                 .as_ref()
                 .map(|entry| entry.word.as_str()),
@@ -3794,7 +3891,7 @@ impl MiniTrans {
     }
 
     fn record_lookup(&mut self, cx: &mut Context<Self>) {
-        if self.sentence_mode || self.counted_generation.is_some() {
+        if !self.word_effects_allowed() || self.counted_generation.is_some() {
             return;
         }
         // A refresh can change ai_generation while the same lookup is being saved.
@@ -3805,7 +3902,10 @@ impl MiniTrans {
             let count = count.await;
             if count >= 2 {
                 let _ = entity.update(cx, |this, cx| {
-                    if this.result && this.counted_generation == Some(generation) {
+                    if this.result
+                        && this.word_effects_allowed()
+                        && this.counted_generation == Some(generation)
+                    {
                         this.lookup_count = count;
                         cx.notify();
                     }
@@ -3816,7 +3916,9 @@ impl MiniTrans {
     }
 
     fn copy_explanation(&mut self, cx: &mut Context<Self>) {
-        if self.sentence_mode || matches!(self.ai_status.as_str(), "请求中" | "流式输出中") {
+        if !self.word_effects_allowed()
+            || matches!(self.ai_status.as_str(), "请求中" | "流式输出中")
+        {
             return;
         }
         let text = explanation_plain_text(&self.ai_text);
@@ -3837,14 +3939,40 @@ impl MiniTrans {
         cx.notify();
     }
 
+    fn copy_sentence_translation(&mut self, cx: &mut Context<Self>) {
+        if !self.sentence_mode()
+            || self.ai_status != "已完成"
+            || self.ai_text.trim().is_empty()
+        {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.ai_text.clone()));
+        let generation = self.ai_generation;
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1500));
+        self.sentence_copy_feedback = Some(cx.spawn(async move |entity, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.ai_generation == generation {
+                    this.sentence_copy_feedback = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     fn submit_explanation(
         &mut self,
         force_refresh: bool,
         user_submit: bool,
         cx: &mut Context<Self>,
     ) {
-        let value = self.query.read(cx).value().trim().to_string();
-        let trimmed = value.trim();
+        let mini_mode = self.mini_mode.is_some();
+        let main_draft = self.query.read(cx).value();
+        let mini_draft = self.mini_mode.as_ref().map(|input| input.read(cx).value());
+        let trimmed = submitted_query(&main_draft, mini_draft.as_deref()).trim();
         if trimmed.is_empty() {
             return;
         }
@@ -3864,13 +3992,11 @@ impl MiniTrans {
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
         self.explanation_copy_feedback = None;
+        self.sentence_copy_feedback = None;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.ai_request_cancelled = Some(cancelled.clone());
         self.chinese_headword = None;
         let generation = self.ai_generation;
-        self.auto_speech_generation =
-            (user_submit && self.saved_reading.tts_auto_pronounce && self.speech.is_none())
-                .then_some(generation);
         let text = trimmed.to_string();
         let mode = self.saved_api.mode.clone();
         let has_chinese = has_chinese_characters(trimmed);
@@ -3882,31 +4008,46 @@ impl MiniTrans {
                 .and_then(|database| database.lookup(trimmed).ok().flatten())
         };
         let local_phrase_hit = local_entry.is_some();
-        let strong_sentence =
-            has_english_sentence_syntax(trimmed) || has_chinese_sentence_syntax(trimmed);
-        let sentence_mode = (is_long_text_query(trimmed) || is_sentence_candidate(trimmed))
-            && (strong_sentence || !local_phrase_hit);
-        self.sentence_mode = sentence_mode;
-        self.translation_only_mode = sentence_mode && has_chinese;
+        // Style changes and explanation refreshes keep the established route for this query.
+        let previous_kind = if same_query && !user_submit {
+            self.result_kind
+        } else {
+            None
+        };
+        let input_plan = query_routing::plan(trimmed, local_phrase_hit);
+        let plan = match previous_kind {
+            Some(QueryKind::Word) => QueryPlan::Word,
+            Some(QueryKind::Sentence) => QueryPlan::Sentence,
+            None => input_plan,
+        };
+        self.result_kind = plan.known_kind();
+        let sentence_mode = self.sentence_mode();
+        self.auto_speech_generation = (user_submit
+            && !sentence_mode
+            && self.saved_reading.tts_auto_pronounce
+            && self.speech.is_none())
+        .then_some(generation);
         if user_submit || !same_query || !sentence_mode {
             self.reset_correction();
-            if sentence_mode && !has_chinese {
+            if sentence_mode && !has_chinese && !mini_mode {
                 self.check_expression(cx);
             }
         }
         if !sentence_mode || !same_query {
             self.close_sentence_tool(cx);
         }
-        if !sentence_mode && let Some(entry) = local_entry {
+        if self.word_effects_allowed()
+            && let Some(entry) = local_entry
+        {
             self.record_lookup(cx);
             self.pronounce_result(generation, entry.word, cx);
         }
         let manual_dictionary_ai = self.saved_reading.dictionary_ai_mode == "manual";
         if !force_refresh
-            && !sentence_mode
+            && self.word_effects_allowed()
             && !has_chinese
             && local_phrase_hit
-            && manual_dictionary_ai
+            && (manual_dictionary_ai || mini_mode)
         {
             self.set_dictionary_result_state(true);
             self.result_query = trimmed.to_string();
@@ -3919,12 +4060,7 @@ impl MiniTrans {
             return;
         }
         let style = self.style;
-        self.status = if sentence_mode {
-            "正在翻译…"
-        } else {
-            "正在请求 AI 讲解…"
-        }
-        .into();
+        self.status = query_in_progress_status(self.result_kind, mini_mode).into();
         self.ai_status = "请求中".into();
         self.ai_text.clear();
         self.ai_cache_hit = false;
@@ -3937,15 +4073,14 @@ impl MiniTrans {
             self.saved_reading.target_language.as_str(),
         );
         let style_name = ["通用", "口语化", "专业的", "友好的"][style.min(3)];
-        let english_translation =
-            sentence_mode && has_chinese && matches!(target_language.as_str(), "英语" | "English");
-        let translation_prompt = format!(
+        let mut translation_prompt = format!(
             "将用户输入翻译成{target_language}。风格要求：{style_name}。只输出译文，不输出解释、标题、Markdown、引号或前后缀。"
         );
-        let request_sentence_mode = sentence_mode;
+        if input_plan == QueryPlan::Classify {
+            translation_prompt.push_str("翻译完整输入，保留原有主语、谓语及完整语义。");
+        }
         let sentence_cache_mode = "gpui-sentence-v1:translation";
         let legacy_target_language = self.saved_reading.target_language.clone();
-        let worker_translation_prompt = translation_prompt.clone();
         let events = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let worker_events = events.clone();
         let worker_cancelled = cancelled.clone();
@@ -3965,8 +4100,18 @@ impl MiniTrans {
                     if worker_cancelled.load(Ordering::Acquire) {
                         return Err("AI 请求已取消。".to_string());
                     }
-                    let settings = settings_store::load(Some(&mode))?
-                        .ok_or_else(|| "当前 API 模式没有已保存的连接设置。".to_string())?;
+                    let settings = settings_store::load(Some(&mode)).and_then(|settings| {
+                        settings.ok_or_else(|| "当前 API 模式没有已保存的连接设置。".to_string())
+                    });
+                    let kind = match &settings {
+                        Ok(settings) => {
+                            query_routing::resolve(plan, &text, settings, &worker_cancelled)?
+                        }
+                        Err(_) => plan.known_kind().unwrap_or(QueryKind::Sentence),
+                    };
+                    push_event(AiStreamEvent::Routed(kind));
+                    let settings = settings?;
+                    let word_effects = kind.allows_word_effects();
                     let endpoint = explanation_cache::endpoint(&settings)?;
                     let mut resolved_headword = None;
                     let read_key = || {
@@ -3974,7 +4119,7 @@ impl MiniTrans {
                             .map(|value| value.filter(|key| !key.trim().is_empty()))
                     };
                     // A failed optional lookup must still allow a local cache hit.
-                    let lookup_key = (has_chinese && !request_sentence_mode).then(read_key);
+                    let lookup_key = (has_chinese && word_effects).then(read_key);
                     if let Some(Ok(Some(api_key))) = lookup_key.as_ref() {
                         let mut lookup_response = String::new();
                         let lookup_result = model_client::stream_translation_with_cancel(
@@ -4013,14 +4158,14 @@ impl MiniTrans {
                     if worker_cancelled.load(Ordering::Acquire) {
                         return Err("AI 请求已取消。".to_string());
                     }
-                    let cache_key = if request_sentence_mode {
+                    let cache_key = if !word_effects {
                         explanation_cache::sentence_cache_key(
                             &mode,
                             &target_language,
                             sentence_cache_mode,
                             &settings.model,
                             &endpoint,
-                            &worker_translation_prompt,
+                            &translation_prompt,
                             &text,
                         )
                     } else {
@@ -4034,7 +4179,7 @@ impl MiniTrans {
                         )
                     };
                     if !force_refresh {
-                        let cached = if request_sentence_mode {
+                        let cached = if !word_effects {
                             explanation_cache::cached_explanation(&cache_key)?
                         } else {
                             explanation_cache::cached_dictionary_explanation(
@@ -4050,7 +4195,8 @@ impl MiniTrans {
                             return Err("AI 请求已取消。".to_string());
                         }
                         if let Some(cached) = cached {
-                            let cache_matches_resolved_headword = !has_chinese
+                            let cache_matches_resolved_headword = !word_effects
+                                || !has_chinese
                                 || resolved_headword.as_ref().is_none_or(|headword| {
                                     cached_chinese_explanation_matches_headword(
                                         &cached,
@@ -4059,16 +4205,22 @@ impl MiniTrans {
                                 });
                             if cache_matches_resolved_headword {
                                 push_event(AiStreamEvent::Cached(cached));
-                                push_event(AiStreamEvent::Done(Ok(())));
                                 return Ok(());
                             }
                         }
                     }
+                    if mini_mode && word_effects {
+                        return if resolved_headword.is_some() {
+                            Ok(())
+                        } else {
+                            Err("未找到基础释义。".to_string())
+                        };
+                    }
                     let api_key = lookup_key
                         .unwrap_or_else(read_key)?
                         .ok_or_else(|| "请先在「翻译服务」中配置 API 密钥。".to_string())?;
-                    let prompt = if request_sentence_mode {
-                        worker_translation_prompt.clone()
+                    let prompt = if !word_effects {
+                        translation_prompt
                     } else {
                         dictionary::explanation_prompt_for_headword(
                             has_chinese,
@@ -4076,30 +4228,43 @@ impl MiniTrans {
                         )
                     };
                     let mut full_text = String::new();
-                    let result = model_client::stream_translation_with_cancel(
-                        &mode,
-                        &settings.host,
-                        &settings.path,
-                        &settings.model,
-                        settings.reasoning_enabled,
-                        &prompt,
-                        &text,
-                        &api_key,
-                        || {
-                            if worker_cancelled.load(Ordering::Acquire) {
-                                Err("AI 请求已取消。".to_string())
-                            } else {
-                                Ok(())
-                            }
-                        },
-                        |delta| {
-                            if worker_cancelled.load(Ordering::Acquire) {
-                                return;
-                            }
+                    let mut accept_delta = |delta: String| {
+                        if !worker_cancelled.load(Ordering::Acquire) {
                             full_text.push_str(&delta);
                             push_event(AiStreamEvent::Delta(delta));
-                        },
-                    );
+                        }
+                    };
+                    let result = if !word_effects && mode == "youdao" {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return Err("AI 请求已取消。".to_string());
+                        }
+                        selection_translation::translate_youdao_sentence(
+                            &settings,
+                            &text,
+                            &target_language,
+                            &api_key,
+                        )
+                        .map(&mut accept_delta)
+                    } else {
+                        model_client::stream_translation_with_cancel(
+                            &mode,
+                            &settings.host,
+                            &settings.path,
+                            &settings.model,
+                            settings.reasoning_enabled,
+                            &prompt,
+                            &text,
+                            &api_key,
+                            || {
+                                if worker_cancelled.load(Ordering::Acquire) {
+                                    Err("AI 请求已取消。".to_string())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            &mut accept_delta,
+                        )
+                    };
                     if worker_cancelled.load(Ordering::Acquire) {
                         return Err("AI 请求已取消。".to_string());
                     }
@@ -4133,8 +4298,17 @@ impl MiniTrans {
                     let mut finished = false;
                     for event in batch {
                         match event {
+                            AiStreamEvent::Routed(kind) => {
+                                this.result_kind = Some(kind);
+                                if kind == QueryKind::Sentence {
+                                    this.auto_speech_generation = None;
+                                }
+                                this.status = query_in_progress_status(Some(kind), mini_mode).into();
+                            }
                             AiStreamEvent::ChineseHeadword(headword) => {
-                                this.chinese_headword = Some(headword);
+                                if this.word_effects_allowed() {
+                                    this.chinese_headword = Some(headword);
+                                }
                             }
                             AiStreamEvent::Delta(delta) => {
                                 if this.ai_status == "请求中" {
@@ -4143,38 +4317,39 @@ impl MiniTrans {
                                 this.ai_text.push_str(&delta);
                             }
                             AiStreamEvent::Cached(cached) => {
+                                if this.word_effects_allowed()
+                                    && mini_mode
+                                    && has_chinese
+                                    && this.chinese_headword.is_none()
+                                {
+                                    this.chinese_headword = cached_chinese_basic_headword(&cached);
+                                }
                                 this.ai_text = cached;
                                 this.ai_cache_hit = true;
-                                this.ai_status = "已完成".into();
-                                this.ai_request_cancelled = None;
-                                this.status = if request_sentence_mode {
-                                    "翻译缓存命中"
-                                } else {
-                                    "AI 深度讲解缓存命中"
-                                }
-                                .into();
-                                this.pronounce_translated_result(
-                                    generation,
-                                    english_translation,
-                                    cx,
-                                );
-                                finished = true;
                             }
                             AiStreamEvent::Done(Ok(())) => {
                                 this.ai_status = "已完成".into();
                                 this.ai_request_cancelled = None;
-                                this.status = if this.ai_cache_hit {
-                                    "AI 深度讲解缓存命中".into()
-                                } else if sentence_mode {
-                                    "翻译完成".into()
-                                } else {
-                                    "AI 翻译与讲解已完成".into()
-                                };
-                                this.pronounce_translated_result(
-                                    generation,
-                                    english_translation,
-                                    cx,
-                                );
+                                this.status = match (
+                                    this.sentence_mode(),
+                                    mini_mode,
+                                    this.ai_cache_hit,
+                                ) {
+                                    (true, _, true) => "翻译缓存命中",
+                                    (true, _, false) => "翻译完成",
+                                    (false, true, true) => "词典缓存命中",
+                                    (false, true, false) => "查词完成",
+                                    (false, false, true) => "AI 深度讲解缓存命中",
+                                    (false, false, false) => "AI 翻译与讲解已完成",
+                                }
+                                .into();
+                                if this.word_effects_allowed() {
+                                    if mini_mode && let Some(entry) = &this.chinese_headword {
+                                        this.pronounce_result(generation, entry.word.clone(), cx);
+                                    } else {
+                                        this.pronounce_dictionary_explanation(generation, cx);
+                                    }
+                                }
                                 finished = true;
                             }
                             AiStreamEvent::Done(Err(error)) => {
@@ -5423,25 +5598,80 @@ impl MiniTrans {
             })
     }
 
+    fn dictionary_card_result(&self) -> Option<Result<Option<DictionaryCardEntry>, String>> {
+        if !self.result || !self.word_effects_allowed() {
+            return None;
+        }
+        if has_chinese_characters(&self.result_query) {
+            return Some(Ok(self.chinese_headword.clone().map(|entry| {
+                DictionaryCardEntry::from_chinese_lookup(entry, self.result_query.clone())
+            })));
+        }
+        Some(match &self.dictionary {
+            Some(database) => database
+                .lookup(&self.result_query)
+                .map(|entry| entry.map(DictionaryCardEntry::from)),
+            None => Err(self
+                .dictionary_error
+                .clone()
+                .unwrap_or_else(|| "本地词库不可用".to_string())),
+        })
+    }
+
+    fn mini_dictionary_entry(&self, _: &Context<Self>) -> Option<DictionaryCardEntry> {
+        let local = self.dictionary_card_result()?.ok().flatten();
+        if local.is_some() || self.ai_status != "已完成" {
+            return local;
+        }
+        if has_chinese_characters(&self.result_query) {
+            return cached_chinese_basic_headword(&self.ai_text).map(|entry| {
+                DictionaryCardEntry::from_chinese_lookup(entry, self.result_query.clone())
+            });
+        }
+        let definitions = explanation_pos_definitions(&self.ai_text)
+            .into_iter()
+            .map(|(pos, meaning)| (pos.to_owned(), meaning))
+            .collect::<Vec<_>>();
+        let short_definition = cached_dictionary_core(&self.ai_text)
+            .filter(|meaning| has_chinese_characters(meaning));
+        if definitions.is_empty() && short_definition.is_none() {
+            return None;
+        }
+        Some(DictionaryCardEntry {
+            word: self.result_query.clone(),
+            phonetic: String::new(),
+            us_phonetic: String::new(),
+            pos: String::new(),
+            translation: String::new(),
+            exchange: String::new(),
+            source_chinese: None,
+            short_definition,
+            definitions: Some(definitions),
+            word_forms: None,
+        })
+    }
+
     fn render_dictionary(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card = self.render_dictionary_composer(window, cx);
-        let sentence_mode = self.sentence_mode;
-        let translation_only_mode = self.translation_only_mode;
+        let sentence_mode = self.sentence_mode();
+        let word_mode = self.word_effects_allowed();
         let result_query = self.result_query.clone();
         let result_has_chinese = has_chinese_characters(&result_query);
+        let translation_only_mode = sentence_mode && result_has_chinese;
         let show_grammar_tool = sentence_mode && !result_has_chinese;
-        let show_writing_upgrade_tool =
-            sentence_mode || (translation_only_mode && result_has_chinese);
+        let show_writing_upgrade_tool = sentence_mode;
         let appearance = self.saved_appearance;
         let (reading_font, reading_size) = reading_typography(appearance, cx);
         let ai_pending = matches!(self.ai_status.as_str(), "请求中" | "流式输出中");
         let has_ai_text = !self.ai_text.trim().is_empty();
         let explanation_copied = self.explanation_copy_feedback.is_some();
+        let can_copy_sentence = has_ai_text && self.ai_status == "已完成";
         let show_loading = ai_pending && !has_ai_text;
+        let sentence_body = sentence_card_body(self.result_kind, ai_pending, has_ai_text);
         let loading = || {
             appearance_motion::loading(
                 appearance.loading_style,
@@ -5740,25 +5970,7 @@ impl MiniTrans {
                     ),
             );
 
-        let dictionary_result = if self.result && !sentence_mode {
-            if result_has_chinese {
-                Some(Ok(self.chinese_headword.clone().map(|entry| {
-                    DictionaryCardEntry::from_chinese_lookup(entry, result_query.clone())
-                })))
-            } else {
-                Some(match &self.dictionary {
-                    Some(database) => database
-                        .lookup(&result_query)
-                        .map(|entry| entry.map(DictionaryCardEntry::from)),
-                    None => Err(self
-                        .dictionary_error
-                        .clone()
-                        .unwrap_or_else(|| "本地词库不可用".to_string())),
-                })
-            }
-        } else {
-            None
-        };
+        let dictionary_result = self.dictionary_card_result();
         let sentence_tool_label = |kind: SentenceToolKind| {
             let Some(panel) = self
                 .sentence_tool_panel
@@ -5853,7 +6065,138 @@ impl MiniTrans {
             .w_full()
             .min_w(px(0.))
             .gap_3()
-            .when(sentence_mode || !result_has_chinese || self.chinese_headword.is_some(), |this| this.child(
+            .when_some(sentence_body, |this, body| {
+                let content = match body {
+                    SentenceCardBody::Translating => loading(),
+                    SentenceCardBody::Translation => {
+                        let translation = result_text("sentence-translation", self.ai_text.clone())
+                            .into_any_element();
+                        let reveal_id = gpui::ElementId::from(format!(
+                            "sentence-translation-reveal-{}-{}-{}",
+                            self.ai_generation, appearance.text_reveal_style, appearance.motion_level,
+                        ));
+                        let translation = if appearance.text_reveal_style == 1 {
+                            appearance_motion::scramble_reveal(
+                                translation,
+                                &self.ai_text,
+                                reveal_id,
+                                appearance.motion_level,
+                                gpui::rgb(0x3f4854).into(),
+                            )
+                        } else {
+                            appearance_motion::reveal(
+                                translation,
+                                reveal_id,
+                                appearance.text_reveal_style,
+                                appearance.motion_level,
+                                false,
+                            )
+                        };
+                        div()
+                            .id("sentence-result-focus")
+                            .track_focus(&self.dictionary_result_focus)
+                            .w_full()
+                            .min_w(px(0.))
+                            .cursor_text()
+                            .text_color(gpui::rgb(0x1d1d1f))
+                            .child(translation)
+                            .contain_text_selection("sentence-translation-result")
+                            .into_any_element()
+                    }
+                    SentenceCardBody::Status => div()
+                        .text_color(gpui::rgb(0x64748b))
+                        .child(if self.ai_status.is_empty() {
+                            "等待译文…".to_string()
+                        } else {
+                            self.ai_status.clone()
+                        })
+                        .into_any_element(),
+                };
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .px(px(15.))
+                        .pb(px(14.))
+                        .rounded_2xl()
+                        .border_1()
+                        .border_color(gpui::rgba(0xcbd5e1b3))
+                        .bg(gpui::rgb(0xffffff))
+                        .shadow(vec![gpui::BoxShadow {
+                            color: gpui::rgb(0x0f172a).opacity(0.045).into(),
+                            offset: gpui::point(px(0.), px(5.)),
+                            blur_radius: px(22.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        }])
+                        .when(sentence_mode && !translation_only_mode, |card| card.child(translation_tabs()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .pt(px(15.))
+                                .px(px(2.))
+                                .pb(px(2.))
+                                .font(reading_font.clone())
+                                .text_size(reading_size)
+                                .line_height(reading_size * 1.7)
+                                .child(content),
+                        )
+                        .when(sentence_mode || body == SentenceCardBody::Translating, |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .mt(px(12.))
+                                    .pt(px(10.))
+                                    .border_t_1()
+                                    .border_color(gpui::rgba(0x0000000f))
+                                    .when(show_grammar_tool, |row| {
+                                        row.child(
+                                            sentence_tool_view::action_button(
+                                                "sentence-grammar-analysis",
+                                                sentence_tool_label(SentenceToolKind::Grammar),
+                                                cx,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_sentence_tool(SentenceToolKind::Grammar, cx);
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        sentence_tool_view::action_button(
+                                            "sentence-writing-upgrade",
+                                            sentence_tool_label(SentenceToolKind::Upgrade),
+                                            cx,
+                                        )
+                                        .disabled(!sentence_mode)
+                                        .when(!sentence_mode, |button| {
+                                            button.text_color(gpui::rgb(0x007aff))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_sentence_tool(SentenceToolKind::Upgrade, cx);
+                                        })),
+                                    )
+                                    .when(can_copy_sentence, |row| {
+                                        row.child(
+                                            sentence_tool_view::action_button(
+                                                "copy-sentence-translation",
+                                                if self.sentence_copy_feedback.is_some() { "已复制" } else { "复制" },
+                                                cx,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_sentence_translation(cx);
+                                            })),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .when(word_mode && (!result_has_chinese || self.chinese_headword.is_some()), |this| this.child(
                 div()
                     .flex()
                     .flex_col()
@@ -5862,121 +6205,16 @@ impl MiniTrans {
                     .border_1()
                     .border_color(gpui::rgb(0xe2e8f0))
                     .bg(gpui::rgb(0xffffff))
-                    .when(!sentence_mode, |this| this.p_3())
-                    .when(sentence_mode, |this| {
-                        this.flex_shrink_0()
-                            .gap_0()
-                            .px(px(15.))
-                            .pb(px(14.))
-                            .border_color(gpui::rgba(0xcbd5e1b3))
-                            .shadow(vec![gpui::BoxShadow {
-                                color: gpui::rgb(0x0f172a).opacity(0.045).into(),
-                                offset: gpui::point(px(0.), px(5.)),
-                                blur_radius: px(22.),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }])
-                            .when(!translation_only_mode, |this| this.child(translation_tabs()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .pt(px(15.))
-                                    .px(px(2.))
-                                    .pb(px(2.))
-                                    .font(reading_font.clone())
-                                    .text_size(reading_size)
-                                    .line_height(reading_size * 1.7)
-                                    .when(has_ai_text, |this| {
-                                        this.child(render_ai_output(
-                                            &self.ai_text,
-                                            None,
-                                            false,
-                                            "translation",
-                                            self.ai_generation,
-                                            appearance,
-                                        ))
-                                    })
-                                    .when(show_loading, |this| this.child(loading()))
-                                    .when(!ai_pending && !has_ai_text, |this| {
-                                        this.child(
-                                            div()
-                                                .text_color(gpui::rgb(0x64748b))
-                                                .child(if self.ai_status.is_empty() {
-                                                    "等待译文…".to_string()
-                                                } else {
-                                                    self.ai_status.clone()
-                                                }),
-                                        )
-                                    }),
-                            )
-                            .when(show_grammar_tool || show_writing_upgrade_tool, |this| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(7.))
-                                        .mt(px(12.))
-                                        .pt(px(10.))
-                                        .border_t_1()
-                                        .border_color(gpui::rgba(0x0000000f))
-                                        .when(show_grammar_tool, |this| {
-                                            this.child(
-                                                sentence_tool_view::action_button(
-                                                    "sentence-grammar-analysis",
-                                                    sentence_tool_label(SentenceToolKind::Grammar),
-                                                    cx,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_sentence_tool(SentenceToolKind::Grammar, cx);
-                                                })),
-                                            )
-                                        })
-                                        .when(show_writing_upgrade_tool, |this| {
-                                            this.child(
-                                                sentence_tool_view::action_button(
-                                                    "sentence-writing-upgrade",
-                                                    sentence_tool_label(SentenceToolKind::Upgrade),
-                                                    cx,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_sentence_tool(SentenceToolKind::Upgrade, cx);
-                                                })),
-                                            )
-                                        }),
-                                )
-                            })
-                    })
-                    .when(!sentence_mode, |this| {
-                this.when_some(
+                    .p_3()
+                .when_some(
                     dictionary_result
                         .as_ref()
                         .and_then(|result| result.as_ref().ok())
                         .and_then(|entry| entry.as_ref()),
                     |this, entry| {
                         let single_word = entry.word.split_whitespace().count() == 1;
-                        let mut definitions = entry.definitions.clone().unwrap_or_else(|| {
-                            dictionary::format_definitions(&entry.pos, &entry.translation)
-                        })
-                            .into_iter()
-                            .map(|(pos, meaning)| (normalized_pos_label(&pos), meaning))
-                            .collect::<Vec<_>>();
-                        if single_word && definitions.is_empty() {
-                            definitions = explanation_pos_definitions(&self.ai_text)
-                                .into_iter()
-                                .map(|(pos, meaning)| (pos.to_string(), meaning))
-                                .collect();
-                        }
-                        if definitions.is_empty()
-                            && let Some(short_definition) = &entry.short_definition
-                        {
-                            definitions.push((String::new(), short_definition.clone()));
-                        }
-                        let word_forms = entry
-                            .word_forms
-                            .clone()
-                            .unwrap_or_else(|| dictionary::format_exchange_items(&entry.exchange));
+                        let definitions = entry.definitions(&self.ai_text);
+                        let word_forms = entry.word_forms();
                         let has_definitions = !definitions.is_empty();
                         let compact = single_word && !has_definitions && word_forms.is_empty();
                         let phonetic = entry.phonetic.trim().trim_matches('/');
@@ -6026,7 +6264,7 @@ impl MiniTrans {
                                                 this.hover_speech = Some(cx.spawn(async move |entity, cx| {
                                                     timer.await;
                                                     let _ = entity.update(cx, |this, cx| {
-                                                        if this.page == 0 && this.ai_generation == generation && this.speech.is_none() {
+                                                        if this.page == 0 && this.word_effects_allowed() && this.ai_generation == generation && this.speech.is_none() {
                                                             this.play_speech(text, SpeechSource::Dictionary, cx);
                                                         }
                                                     });
@@ -6218,8 +6456,7 @@ impl MiniTrans {
                                 .child(format!("本地词库查询失败：{error}")),
                         )
                     },
-                )
-                    }),
+                ),
             ))
             .when_some(
                 self.correction.as_ref().filter(|_| sentence_mode && has_ai_text),
@@ -6243,7 +6480,7 @@ impl MiniTrans {
                     ))
                 },
             )
-            .when(!sentence_mode, |this| this.child(
+            .when(word_mode, |this| this.child(
                 div()
                     .flex()
                     .flex_col()
@@ -6543,14 +6780,14 @@ impl MiniTrans {
                 ))
             })
             .when(self.result, |this| {
-                let results = if sentence_mode {
-                    results.into_any_element()
-                } else {
+                let results = if word_mode {
                     results
                         .id("dictionary-result-focus")
                         .track_focus(&self.dictionary_result_focus)
                         .contain_text_selection("dictionary-word-results")
                         .into_any_element()
+                } else {
+                    results.into_any_element()
                 };
                 this.child(main_scroll::vertical(
                     "dictionary-results-scroll",
@@ -6566,6 +6803,9 @@ impl MiniTrans {
 impl Render for MiniTrans {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         gpui_base::GlobalState::set_app_motion_enabled(cx, self.saved_appearance.motion_level != 0);
+        if self.mini_mode.is_some() {
+            return self.render_mini_mode(window, cx);
+        }
         if self.page != 5 {
             self.cache_page.entered = false;
         }
@@ -6617,20 +6857,29 @@ impl Render for MiniTrans {
             .size_full()
             .relative()
             .flex()
+            .flex_col()
             .bg(gpui::rgb(0xf5f5f7))
             .text_color(gpui::rgb(0x1e293b))
-            .child(sidebar)
+            .child(self.render_main_titlebar(cx))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
                     .min_h(px(0.))
                     .flex()
-                    .flex_col()
-                    .p_4()
-                    .child(body),
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .p_4()
+                            .child(body),
+                    ),
             )
+            .into_any_element()
     }
 }
 
@@ -6748,9 +6997,9 @@ fn main() {
                     window_min_size: Some(size(px(760.0), px(560.0))),
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("MiniTrans".into()),
-                        ..Default::default()
+                        ..gpui_component::TitleBar::title_bar_options()
                     }),
-                    ..Default::default()
+                    ..gpui_component::TitleBar::window_options()
                 },
                 move |window, cx| {
                     #[cfg(target_os = "windows")]
@@ -6952,6 +7201,7 @@ fn main() {
                             collapsed: settings_store::load_sidebar_collapsed(),
                             sidebar: sidebar::SidebarState::new(cx),
                             query,
+                            mini_mode: None,
                             dictionary_result_focus: cx.focus_handle(),
                             prompt,
                             saved_prompt,
@@ -7149,8 +7399,7 @@ fn main() {
                             result_query: String::new(),
                             counted_generation: None,
                             lookup_count: 0,
-                            sentence_mode: false,
-                            translation_only_mode: false,
+                            result_kind: None,
                             sentence_tool_panel: None,
                             sentence_tool_copy_feedback: None,
                             correction: None,
@@ -7165,6 +7414,7 @@ fn main() {
                             copied: false,
                             dictionary_copy_feedback: None,
                             explanation_copy_feedback: None,
+                            sentence_copy_feedback: None,
                             style: 0,
                             pinned: false,
                             selection_toolbar: general.preferences.selection_toolbar,
