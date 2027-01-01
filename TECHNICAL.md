@@ -4,9 +4,9 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.3.3`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.4.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。「关于」页与更新检查分别在 `about.rs` 和 `update_check.rs` 中读取 Cargo 编译时提供的 `CARGO_PKG_VERSION`。
 
-构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。PE 文件版本和产品版本的数值字段均为 `1,3,3,0`，字符串均为 `1.3.3`。
+构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。PE 文件版本和产品版本的数值字段均为 `1,4,0,0`，字符串均为 `1.4.0`。
 
 主要依赖分层如下：
 
@@ -17,9 +17,9 @@
 | HTTP 与流 | `reqwest`、Tokio、Tokio Tungstenite、`futures-util` |
 | 序列化与校验 | Serde、Serde JSON、SHA-2、UUID |
 | Windows 桌面功能 | `keyring`、`windows`、`windows-sys`、`rodio`、WASAPI、COM/SAPI |
-| 本地 GPUI 补丁 | `vendor/gpui-base`、`vendor/gpui-component` |
+| 本地 GPUI 补丁 | `vendor/gpui-base`、`vendor/gpui-component`、`vendor/gpui_renderer_d3d11` |
 
-`gpui-base` 和 `gpui-component` 通过 `[patch.crates-io]` 指向 `vendor/`。这些源码与应用编译依赖绑定，更新或移除它们需要同步检查 Cargo patch 和调用方 API。
+`gpui-base`、`gpui-component` 和 `gpui_renderer_d3d11` 通过 `[patch.crates-io]` 指向 `vendor/`。这些源码与应用编译依赖绑定，更新或移除它们需要同步检查 Cargo patch 和调用方 API。
 
 常用命令如下：
 
@@ -30,7 +30,7 @@ cargo run
 
 `cargo check` 检查编译，`cargo run` 构建并运行 GUI。
 
-Windows 安装包由 `installer/minitrans.iss` 定义。在仓库根目录运行 `cargo build --release --target-dir .\target`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.3.3.exe`。安装包的 `VersionInfoVersion` 为 `1.3.3.0`。`dist/` 由 `.gitignore` 排除，发布时单独上传安装包。
+Windows 安装包由 `installer/minitrans.iss` 定义。在仓库根目录运行 `cargo build --release --target-dir .\target`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.4.0.exe`。安装包的 `VersionInfoVersion` 为 `1.4.0.0`。`dist/` 由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
@@ -39,6 +39,12 @@ Windows 安装包由 `installer/minitrans.iss` 定义。在仓库根目录运行
 `main` 先安装 Rust panic hook，再协调 Windows 单实例。`src/single_instance.rs` 使用 Windows 平台机制判断实例，并将后续恢复请求传递给已有应用。应用初始化托盘后，托盘流程由 `src/tray.rs` 管理。托盘左键恢复主窗口，右键菜单提供划词开关、窗口恢复/设置和退出等操作。
 
 主窗口的关闭处理会检查托盘是否可用以及应用是否处于显式退出流程。托盘可用且应用没有退出时，关闭操作隐藏窗口。托盘不可用或应用明确退出时，关闭流程允许结束应用。
+
+### Windows 简洁模式
+
+`mini_mode.rs` 在主窗口的同一个根视图中切换布局，保留当前查询与结果。简洁模式使用单行输入、基础词典卡片或完整译文，并复用主窗口的提交、缓存和手动朗读入口。深度讲解由主窗口负责，简洁模式优先使用已有基础结果。
+
+`mini_window.rs` 保存并还原原窗口位置与样式，按 DPI 换算 375 px 宽度、110 px 空状态高度和 400 px 最大高度。内容过长时结果区内部滚动。Windows 焦点和鼠标进入/离开消息驱动窗口不透明度在 55% 与 100% 之间切换，置顶时沿用相同规则。
 
 ## 3. 根视图状态和页面切换
 
@@ -69,26 +75,22 @@ Enter 或「翻译」提交去除两端空白的文本，Shift+Enter 插入换�
 一次查询的主要阶段如下：
 
 1. 根视图读取查询文本、当前 API 配置、方向和解释模式。
-2. 根据文本长度、语言和查询类型选择词典查询、句子翻译或解释路径。在「英汉互译」中，汉字输入确定目标语言为英语，英文输入确定目标语言为简体中文，保存的目标语言偏好不会覆盖该方向规则。
-3. 创建新的结果代次并更新界面状态。旧代次到达的事件会被丢弃。
-4. 英文词条查询 ECDICT。主窗口查询中文词条时，若能读取非空凭据，先通过模型客户端请求结构化词头 JSON。句子翻译或词条讲解随后按各自缓存规则查询 SQLite，再决定是否继续调用模型。
+2. 主窗口与简洁模式共用提交入口，划词弹窗也调用 `query_routing.rs`。句末标点、换行和长文本走整句翻译。纯汉字 1～2 字按词处理，5 字及以上按句处理。无精确命中的 3～4 字纯汉字和其他待判输入由模型返回 `kind`（`word` 或 `sentence`），判定失败或格式无效时走整句翻译。在「英汉互译」中，汉字输入确定目标语言为英语，英文输入确定目标语言为简体中文，保存的目标语言偏好不会覆盖该方向规则。
+3. 创建新结果代次并更新界面。主窗口等待词句判断时与等待译文时共用「正在翻译…」骨架。旧代次到达的事件会被丢弃。
+4. 确认为词后才进入词典结果、英文词头反查、单词讲解缓存和偶遇计数流程。句子走独立缓存路径，输出完整译文。
 5. 在 GPUI 后台执行器启动网络/缓存工作。模型响应通过流式回调写入线程安全事件队列。
-6. 前台 GPUI 任务轮询队列并更新视图。完成、错误、取消和进度事件都在根视图对应的 UI 状态中呈现。
-7. 查询成功后按设置决定是否启动语音播放。
+6. 前台 GPUI 任务轮询队列并更新视图。完成、错误、取消和进度事件都在根视图对应的 UI 状态中呈现。句子译文可以划选复制，也提供全文复制按钮。
+7. 查询成功后，词或固定短语按设置决定是否自动朗读，句子需手动触发朗读。
 
 ```mermaid
 flowchart TD
-    A[查询输入] --> B[main.rs 分类与新代次]
-    B --> C[本地词典与解释缓存查询]
-    C --> D{缓存或本地结果可用}
-    D -->|是| E[更新结果视图]
-    D -->|否| F[model_client 请求]
-    F --> G[SSE 文本增量]
-    G --> H[线程安全事件队列]
-    H --> I[GPUI 前台任务检查代次]
-    I --> E
-    E --> J[解释缓存写入]
-    E --> K[按偏好播放语音]
+    A[查询输入] --> B{query_routing 判定词句}
+    B -->|词或固定短语| C[词典与单词讲解缓存]
+    B -->|句子| D[译文缓存]
+    C --> E[通过缓存或模型更新词条卡片]
+    D --> F[通过缓存或模型更新完整译文]
+    E --> G[按规则统计偶遇及自动朗读]
+    F --> H[手动朗读与复制]
 ```
 
 图中省略了错误、取消和进度分支。每个新查询会产生新代次，前台只接受当前代次对应的事件。
@@ -127,7 +129,7 @@ flowchart TD
 
 选中文本流程分布在 `selection.rs`、`selection_windows.rs` 和 `selection_translation.rs`。Windows 集成安装选区监测/覆盖层并创建紧凑工具栏及独立翻译窗口。选区事件经异步通道送至 UI 侧处理。工具栏动作包括翻译、复制和展开到主查询。独立翻译窗口有固定、复制、重试/刷新和语音等操作。Escape 或窗口外点击会隐藏临时工具窗口。
 
-弹窗接收新选区时由 `is_popup_sentence` 判定显示模式，流式更新沿用该判定。例如 `I love you` 按整句显示，`look  forward to` 归一化空白后命中短语表。词条和整句的原文区高度上限均为 88 px，超出时可纵向滚动。
+弹窗接收新选区时，`selection_translation.rs` 通过共享分流模块取得最终类型，再在流式更新前通知弹窗。句子使用完整译文布局，词条布局和偶遇计数由词类结果触发。词条和整句的原文区高度上限均为 88 px，超出时可纵向滚动。
 
 `TranslationText::from_word_markdown` 解析词条的音标、词性和释义。`from_sentence` 按纯文本显示整句译文，保留词典标签、Markdown 符号、缩进和空行。复制按钮取完整译文，拖选复制按原始 UTF-8 字节偏移截取选区，保留跨行的 CRLF。多行选区高亮按实际布局行高绘制。
 
@@ -219,7 +221,7 @@ MP3 直接从内存解码。若发起朗读时输出流刚打开不足 1 秒，�
 
 系统离线语音经 COM/SAPI 独立输出，按文本语言和英语口音选择音色。共享输出可用时沿用冷启动等待，打开失败时仍可调用 SAPI。两条播放路径共用互斥锁并支持取消。非 Windows 播放接口返回不可用错误。
 
-主窗口自动朗读时，中文词条使用反查出的英文词头，中文句子在英文译文有效时使用译文，英文词条和句子使用英文原文。输入栏朗读当前草稿，只有草稿与已提交的中文句子一致且英文译文有效时才朗读译文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
+主窗口、简洁模式和划词弹窗只对已经确定为词或固定短语的结果按设置自动朗读。主窗口自动朗读中文词条时使用反查出的英文词头，英文词条使用英文原文。句子翻译仅支持手动朗读。输入栏朗读当前草稿，只有草稿与已提交的中文句子一致且英文译文有效时才朗读译文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
 
 朗读按钮的高亮和再次点击停止共用 `speech_playback::toggle_playback` 的判定。仅句子模式下的 `SpeechSource::Dictionary` 会记录 `ai_generation`。当前播放和新请求都带有代次时按代次匹配。输入栏、纠错建议句、划词弹窗等其他组合按去除两端空白后的实际朗读文本匹配。切页、隐藏划词弹窗或在弹窗重新翻译时，当前朗读继续。手动选择其他朗读内容会替换当前任务，自动朗读仅在空闲时触发。
 
@@ -239,7 +241,10 @@ TTS 主要边界如下：
 
 | 文件 | 主要职责 |
 | --- | --- |
-| `src/main.rs` | 应用根视图、页面、查询方向与分类、词头卡片、TTS 目标选择、请求协调、窗口生命周期 |
+| `src/main.rs` | 应用根视图、页面、查询方向、词头卡片、TTS 目标选择、请求协调、窗口生命周期 |
+| `src/mini_mode.rs` | 简洁模式布局、输入、结果卡片和切换入口 |
+| `src/mini_window.rs` | Windows 简洁模式窗口尺寸、窗口还原和事件驱动透明度 |
+| `src/query_routing.rs` | 主窗口、简洁模式和划词弹窗共享的词句分类、模型判定与回退 |
 | `src/sidebar.rs` | 导航、键盘焦点、折叠状态及动效 |
 | `src/about.rs` | 版本信息、更新日志、下载进度和重试操作 |
 | `src/update_check.rs` | GitHub Release 查询、版本比较和日志持久化 |

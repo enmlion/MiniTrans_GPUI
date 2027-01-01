@@ -39,7 +39,10 @@ MiniTrans_GPUI/
 │   ├── main.rs
 │   ├── main_scroll.rs
 │   ├── main_window_icon.rs
+│   ├── mini_mode.rs
+│   ├── mini_window.rs
 │   ├── model_client.rs
+│   ├── query_routing.rs
 │   ├── selection.rs
 │   ├── selection_translation.rs
 │   ├── selection_windows.rs
@@ -331,6 +334,16 @@ MiniTrans_GPUI/
     │       ├── undo_history.rs
     │       ├── value_mapping.rs
     │       └── virtual_list.rs
+    ├── gpui_renderer_d3d11/
+    │   ├── build.rs
+    │   ├── Cargo.toml
+    │   ├── LICENSE-APACHE
+    │   └── src/
+    │       ├── directx_atlas.rs
+    │       ├── directx_devices.rs
+    │       ├── directx_renderer.rs
+    │       ├── gpui_renderer_d3d11.rs
+    │       └── shaders.hlsl
     └── gpui-component/
         ├── .cargo-ok
         ├── .cargo_vcs_info.json
