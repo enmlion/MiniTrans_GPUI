@@ -30,9 +30,12 @@ mod appearance_motion;
 mod cache_generation;
 mod cache_page;
 mod cache_storage;
+mod correction_card;
 mod dictionary;
+mod dictionary_composer;
 mod dictionary_manager;
 mod explanation_cache;
+mod expression_correction;
 mod lookup_counts;
 mod main_scroll;
 #[cfg(target_os = "windows")]
@@ -2463,6 +2466,7 @@ struct MiniTrans {
     status: String,
     result: bool,
     dictionary_stage_generation: u64,
+    composer_layout: dictionary_composer::ComposerLayout,
     result_query: String,
     counted_generation: Option<u64>,
     lookup_count: u32,
@@ -2470,6 +2474,9 @@ struct MiniTrans {
     translation_only_mode: bool,
     sentence_tool_panel: Option<SentenceToolPanel>,
     sentence_tool_copy_feedback: Option<gpui::Task<()>>,
+    correction: Option<expression_correction::ExpressionCorrection>,
+    correction_cancelled: Option<Arc<AtomicBool>>,
+    correction_copy_feedback: Option<gpui::Task<()>>,
     ai_status: String,
     ai_text: String,
     chinese_headword: Option<dictionary::ChineseHeadwordLookup>,
@@ -2570,11 +2577,13 @@ impl DictionaryCardEntry {
 enum SpeechSource {
     Preview,
     Dictionary,
+    Composer,
+    Correction,
     Selection,
 }
 
 struct ActiveSpeech {
-    source: SpeechSource,
+    report_error: bool,
     key: speech_playback::PlaybackKey,
     cancelled: Arc<AtomicBool>,
     playing: bool,
@@ -2583,6 +2592,7 @@ struct ActiveSpeech {
 impl Drop for MiniTrans {
     fn drop(&mut self) {
         self.cancel_ai_request();
+        self.reset_correction();
         if let Some(DictionaryJob::Downloading(cancelled)) = &self.dictionary_job {
             dictionary_manager::cancel(cancelled);
         }
@@ -2600,7 +2610,7 @@ impl MiniTrans {
 
     pub(crate) fn navigate_to(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
-            self.stop_speech();
+            self.clear_pending_speech();
             self.reset_settings_draft(self.page, window, cx);
             self.page = page;
             self.reset_settings_draft(page, window, cx);
@@ -2822,13 +2832,6 @@ impl MiniTrans {
         self.saved_appearance.motion_level
     }
 
-    pub(crate) fn stop_selection_speech(&mut self, cx: &mut Context<Self>) {
-        if self.speech.as_ref().is_some_and(|active| active.source == SpeechSource::Selection) {
-            self.stop_speech();
-            cx.notify();
-        }
-    }
-
     pub(crate) fn selection_popup_preferences(&self, _: &App) -> (AppearancePreferences, String) {
         (
             self.saved_appearance,
@@ -2836,13 +2839,21 @@ impl MiniTrans {
         )
     }
 
-    fn stop_speech(&mut self) {
+    fn clear_pending_speech(&mut self) {
         self.hover_speech = None;
         self.auto_speech_generation = None;
+        self.speech_message.clear();
+        if let Some(active) = self.speech.as_mut() {
+            // Playback can outlive the page or settings that requested it.
+            active.report_error = false;
+        }
+    }
+
+    fn stop_speech(&mut self) {
         if let Some(active) = self.speech.take() {
             active.cancelled.store(true, Ordering::Release);
         }
-        self.speech_message.clear();
+        self.clear_pending_speech();
     }
 
     fn speech_sentence_generation(&self, source: SpeechSource) -> Option<u64> {
@@ -2870,7 +2881,6 @@ impl MiniTrans {
         if text.trim().is_empty() {
             return;
         }
-        self.stop_speech();
         let preview = source == SpeechSource::Preview;
         let preferences = if preview {
             self.general_preferences(cx)
@@ -2881,6 +2891,7 @@ impl MiniTrans {
         let entered_key = if preview && !system_engine {
             let value = self.tts_api_key.read(cx).value().trim().to_owned();
             if self.tts_key_clear_pending && value.is_empty() {
+                self.clear_pending_speech();
                 self.speech_message =
                     "朗读失败：已标记清除 TTS API Key，请填写新密钥后试听。".into();
                 cx.notify();
@@ -2896,9 +2907,10 @@ impl MiniTrans {
         } else {
             preferences.tts_voice_us
         };
+        self.stop_speech();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.speech = Some(ActiveSpeech {
-            source,
+            report_error: true,
             key: speech_playback::PlaybackKey {
                 text: text.trim().to_owned(),
                 sentence_generation: self.speech_sentence_generation(source),
@@ -2906,9 +2918,7 @@ impl MiniTrans {
             cancelled: cancelled.clone(),
             playing: false,
         });
-        if preview {
-            self.speech_message = "正在朗读…".into();
-        }
+        let requested_at = std::time::Instant::now();
         let worker_cancelled = cancelled.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let task = cx.background_executor().spawn(async move {
@@ -2932,12 +2942,15 @@ impl MiniTrans {
                 let _ = started_tx.send(());
             };
             match audio {
-                Some(audio) => speech_playback::play_mp3(audio, &worker_cancelled, started),
+                Some(audio) => {
+                    speech_playback::play_mp3(audio, &worker_cancelled, requested_at, started)
+                }
                 None => speech_playback::speak_system(
                     &text,
                     british,
                     preferences.tts_rate,
                     &worker_cancelled,
+                    requested_at,
                     started,
                 ),
             }
@@ -2955,16 +2968,13 @@ impl MiniTrans {
             }
             let result = task.await;
             let _ = entity.update(cx, |this, cx| {
-                if this
-                    .speech
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(&active.cancelled, &cancelled))
+                if let Some(active) = this.speech.as_ref()
+                    && Arc::ptr_eq(&active.cancelled, &cancelled)
                 {
+                    if active.report_error && let Err(error) = result {
+                        this.speech_message = format!("朗读失败：{error}");
+                    }
                     this.speech = None;
-                    this.speech_message = result
-                        .err()
-                        .map(|error| format!("朗读失败：{error}"))
-                        .unwrap_or_default();
                     cx.notify();
                 }
             });
@@ -3022,7 +3032,7 @@ impl MiniTrans {
         if self.settings_saving {
             return;
         }
-        self.stop_speech();
+        self.clear_pending_speech();
         let preferences = self.general_preferences(cx);
         let saved_reading = preferences.clone();
         let entered_key = self.tts_api_key.read(cx).value().to_string();
@@ -3481,13 +3491,14 @@ impl MiniTrans {
     }
 
     fn update_query(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_speech();
+        self.clear_pending_speech();
         self.query
             .update(cx, |query, cx| query.set_value(value, window, cx));
         if value.trim().is_empty() {
             self.reset_search();
         } else {
             self.reset_sentence_tool();
+            self.reset_correction();
             self.cancel_ai_request();
             self.ai_generation = self.ai_generation.wrapping_add(1);
             self.explanation_copy_feedback = None;
@@ -3583,7 +3594,7 @@ impl MiniTrans {
     }
 
     fn reset_search(&mut self) {
-        self.stop_speech();
+        self.clear_pending_speech();
         self.cancel_ai_request();
         self.ai_generation = self.ai_generation.wrapping_add(1);
         self.explanation_copy_feedback = None;
@@ -3595,6 +3606,7 @@ impl MiniTrans {
         self.sentence_mode = false;
         self.translation_only_mode = false;
         self.reset_sentence_tool();
+        self.reset_correction();
         self.result_query.clear();
         self.status.clear();
         self.copied = false;
@@ -3605,6 +3617,39 @@ impl MiniTrans {
     fn submit(&mut self, cx: &mut Context<Self>) {
         self.close_sentence_tool(cx);
         self.submit_explanation(false, true, cx);
+    }
+
+    fn reset_correction(&mut self) {
+        if let Some(cancelled) = self.correction_cancelled.take() {
+            cancelled.store(true, Ordering::Release);
+        }
+        self.correction = None;
+        self.correction_copy_feedback = None;
+    }
+
+    fn check_expression(&mut self, cx: &mut Context<Self>) {
+        let text = self.result_query.clone();
+        let mode = self.saved_api.mode.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.correction_cancelled = Some(cancelled.clone());
+        let worker_cancelled = cancelled.clone();
+        let request = cx
+            .background_executor()
+            .spawn(async move { expression_correction::run(&text, &mode, &worker_cancelled) });
+        cx.spawn(async move |entity, cx| {
+            let correction = request.await;
+            let _ = entity.update(cx, |this, cx| {
+                // Style changes restart translation while the same correction is still valid.
+                if let Some(active) = &this.correction_cancelled
+                    && Arc::ptr_eq(active, &cancelled)
+                {
+                    this.correction_cancelled = None;
+                    this.correction = correction;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn reset_sentence_tool(&mut self) -> bool {
@@ -3720,7 +3765,9 @@ impl MiniTrans {
     fn pronounce_result(&mut self, generation: u64, text: String, cx: &mut Context<Self>) {
         if self.page == 0 && self.auto_speech_generation == Some(generation) {
             self.auto_speech_generation = None;
-            self.play_speech(text, SpeechSource::Dictionary, cx);
+            if self.speech.is_none() {
+                self.play_speech(text, SpeechSource::Dictionary, cx);
+            }
         }
     }
 
@@ -3807,7 +3854,7 @@ impl MiniTrans {
         {
             return;
         }
-        self.stop_speech();
+        self.clear_pending_speech();
         let same_query = self.result_query == trimmed;
         if user_submit || !same_query {
             self.counted_generation = None;
@@ -3822,7 +3869,8 @@ impl MiniTrans {
         self.chinese_headword = None;
         let generation = self.ai_generation;
         self.auto_speech_generation =
-            (user_submit && self.saved_reading.tts_auto_pronounce).then_some(generation);
+            (user_submit && self.saved_reading.tts_auto_pronounce && self.speech.is_none())
+                .then_some(generation);
         let text = trimmed.to_string();
         let mode = self.saved_api.mode.clone();
         let has_chinese = has_chinese_characters(trimmed);
@@ -3840,6 +3888,12 @@ impl MiniTrans {
             && (strong_sentence || !local_phrase_hit);
         self.sentence_mode = sentence_mode;
         self.translation_only_mode = sentence_mode && has_chinese;
+        if user_submit || !same_query || !sentence_mode {
+            self.reset_correction();
+            if sentence_mode && !has_chinese {
+                self.check_expression(cx);
+            }
+        }
         if !sentence_mode || !same_query {
             self.close_sentence_tool(cx);
         }
@@ -4823,7 +4877,7 @@ impl MiniTrans {
                     state.set_value("", window, cx);
                     state.set_placeholder("保存设置后清除密钥", window, cx);
                 });
-                this.stop_speech();
+                this.clear_pending_speech();
                 this.tts_key_clear_pending = true;
                 this.settings_dirty = true;
                 cx.notify();
@@ -4945,7 +4999,7 @@ impl MiniTrans {
                     .checked(self.tts_auto_pronounce)
                     .on_change(cx.listener(|this, value, _, cx| {
                         this.tts_auto_pronounce = *value;
-                        this.stop_speech();
+                        this.clear_pending_speech();
                         this.settings_dirty = true;
                         cx.notify();
                     })),
@@ -4960,7 +5014,7 @@ impl MiniTrans {
                     .checked(self.hover_pronounce)
                     .on_change(cx.listener(|this, value, _, cx| {
                         this.hover_pronounce = *value;
-                        this.stop_speech();
+                        this.clear_pending_speech();
                         this.settings_dirty = true;
                         cx.notify();
                     })),
@@ -5374,13 +5428,7 @@ impl MiniTrans {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let compact_rows = self.result.then_some(4);
-        self.query.update(cx, |query, cx| {
-            query.set_compact_auto_grow(compact_rows, cx)
-        });
-        let query_text = self.query.read(cx).value().to_string();
-        let trimmed = query_text.trim().to_string();
-        let button_disabled = trimmed.is_empty() || self.status.starts_with("正在");
+        let card = self.render_dictionary_composer(window, cx);
         let sentence_mode = self.sentence_mode;
         let translation_only_mode = self.translation_only_mode;
         let result_query = self.result_query.clone();
@@ -5422,186 +5470,6 @@ impl MiniTrans {
                 self.speech_motion_level(),
             )
         };
-        let input = Textarea::new(&self.query)
-            .small()
-            .placeholder_color(gpui::rgb(0xaeaeb2))
-            .when(!self.result, |input| input.h(px(72.)))
-            .text_size(px(16.))
-            .line_height(px(if self.result { 20. } else { 22. }))
-            .bordered(false)
-            .appearance(false)
-            .border_0()
-            .shadow_none()
-            .when(self.result, |input| input.py(px(0.)))
-            .aria_label("输入单词、短语或句子");
-        let source_actions = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(5.))
-            .when(self.result && sentence_mode, |this| {
-                let active = self.speech.is_some()
-                    && self.speech_active(self.sentence_speech_text(cx), SpeechSource::Dictionary);
-                this.child(animate_speech_button(
-                    speech_button("read-source", active)
-                        .size(px(30.))
-                        .rounded(px(10.))
-                        .tooltip(if translation_only_mode {
-                            "朗读英文译文"
-                        } else {
-                            "朗读原文"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let text = this.sentence_speech_text(cx).to_owned();
-                            this.toggle_speech(text, SpeechSource::Dictionary, cx);
-                        })),
-                    "read-source",
-                    active,
-                ))
-            })
-            .child(
-                feedback_button("copy-source")
-                    .ghost()
-                    .size(px(30.))
-                    .flex_shrink_0()
-                    .rounded(px(10.))
-                    .icon(
-                        Icon::new(if self.copied {
-                            gpui_kit_assets::IconName::CopyCheck
-                        } else {
-                            gpui_kit_assets::IconName::Copy
-                        })
-                        .text_color(gpui::rgb(0x7b8492)),
-                    )
-                    .tooltip(if self.copied {
-                        "已复制原文"
-                    } else {
-                        "复制原文"
-                    })
-                    .disabled(trimmed.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let text = this.query.read(cx).value().to_string();
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.copied = true;
-                        this.status = "原文已复制".into();
-                        let timer = cx
-                            .background_executor()
-                            .timer(std::time::Duration::from_millis(1300));
-                        this.dictionary_copy_feedback = Some(cx.spawn(async move |entity, cx| {
-                            timer.await;
-                            let _ = entity.update(cx, |this, cx| {
-                                this.copied = false;
-                                cx.notify();
-                            });
-                        }));
-                        cx.notify();
-                    })),
-            )
-            .child(
-                feedback_button("clear-query")
-                    .ghost()
-                    .size(px(30.))
-                    .px_0()
-                    .flex_shrink_0()
-                    .rounded(px(10.))
-                    .child(fading_icon(
-                        Icon::new(gpui_kit_assets::IconName::Eraser)
-                            .size(px(16.))
-                            .text_color(gpui::rgb(0x7b8492)),
-                        format!("clear-query-feedback-{}", self.query_clear_generation),
-                        appearance.motion_level,
-                        self.query_clearing,
-                    ))
-                    .tooltip("清空")
-                    .disabled(trimmed.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_query_with_feedback(window, cx);
-                    })),
-            );
-        let translate_action = feedback_button("translate")
-            .primary()
-            .flex_shrink_0()
-            .accessibility_label("翻译")
-            .child(div().text_size(px(13.)).font_semibold().child("翻译"))
-            .w(px(72.))
-            .h(px(32.))
-            .rounded(px(11.))
-            .disabled(button_disabled)
-            .when(button_disabled, |button| {
-                button
-                    .bg(gpui::rgb(0xf1f5f9))
-                    .text_color(gpui::rgb(0x94a3b8))
-            })
-            .when(!button_disabled, |button| {
-                button
-                    .bg(gpui::rgb(0x2563eb))
-                    .text_color(gpui::rgb(0xffffff))
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)));
-        let (card_border, shadow_color, shadow_offset, shadow_blur) = if self.result {
-            (0xcbd5e1cc, gpui::rgb(0x0f172a).opacity(0.06), 8., 30.)
-        } else {
-            (0x00000012, gpui::rgb(0x000000).opacity(0.025), 1., 2.)
-        };
-        let card = div()
-            .flex()
-            .when(self.result, |card| card.flex_row().items_center())
-            .when(!self.result, |card| card.flex_col())
-            .gap(px(4.))
-            .px(px(14.))
-            .py(px(10.))
-            .when(!self.result, |card| card.px(px(16.)).pt(px(12.)))
-            .rounded(px(18.))
-            .border_1()
-            .border_color(gpui::rgba(card_border))
-            .shadow(vec![gpui::BoxShadow {
-                color: shadow_color.into(),
-                offset: gpui::point(px(0.), px(shadow_offset)),
-                blur_radius: px(shadow_blur),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .bg(gpui::rgb(0xffffff))
-            .when(!self.result, |card| {
-                card.child(
-                    div()
-                        .self_start()
-                        .w(px(116.))
-                        .rounded_full()
-                        .bg(gpui::rgb(0xf1f5f9))
-                        .child(
-                            Select::new(&self.direction)
-                                .w_full()
-                                .h(px(30.))
-                                .appearance(false)
-                                .accessibility_label("翻译方向"),
-                        ),
-                )
-            })
-            .when(self.result, |card| {
-                card.child(
-                    div().flex_shrink_0().w(px(120.)).child(
-                        Select::new(&self.direction)
-                            .w_full()
-                            .h(px(30.))
-                            .appearance(false)
-                            .accessibility_label("翻译方向"),
-                    ),
-                )
-            })
-            .child(input.when(self.result, |input| input.flex_1().min_w(px(0.))))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(!self.result, |row| row.justify_start().gap(px(5.)))
-                    .when(self.result, |row| row.flex_shrink_0())
-                    .when(!self.result, |row| row.w_full().justify_between())
-                    .child(source_actions)
-                    .child(translate_action),
-            );
-
         let (greeting, hero_tip) = if self.hero_easter_egg {
             (
                 "别点啦，单词都要被你晃晕了 😵",
@@ -6354,6 +6222,10 @@ impl MiniTrans {
                     }),
             ))
             .when_some(
+                self.correction.as_ref().filter(|_| sentence_mode && has_ai_text),
+                |this, correction| this.child(correction_card::render(self, correction, cx)),
+            )
+            .when_some(
                 self.sentence_tool_panel.as_ref().filter(|panel| {
                     self.result
                         && match panel.kind {
@@ -6851,6 +6723,15 @@ fn main() {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx: &mut App| {
+            #[cfg(windows)]
+            {
+                let mut output = Some(speech_playback::start_output());
+                cx.on_app_quit(move |_| {
+                    drop(output.take());
+                    std::future::ready(())
+                })
+                .detach();
+            }
             gpui_component::init(cx);
             gpui_component::Theme::update(cx, |theme| {
                 theme.ring = gpui::rgb(0x2563eb).into();
@@ -6939,7 +6820,7 @@ fn main() {
                         let query = cx.new(|cx| {
                             TextareaState::new(window, cx)
                                 .placeholder(
-                                    "输入单词、短语或句子…（Enter 翻译，Shift+Enter 换行）",
+                                    "输入单词、短语或句子...（Enter 翻译，Shift+Enter 换行）",
                                 )
                                 .submit_on_enter(true)
                         });
@@ -6964,15 +6845,18 @@ fn main() {
                                     shift: false,
                                     secondary: false,
                                 } => this.submit(cx),
-                                InputEvent::Change if this.result => {
-                                    let value = query.read(cx).value();
-                                    let draft = value.trim();
-                                    if draft.is_empty() {
-                                        this.reset_search();
-                                        cx.notify();
-                                    } else if draft != this.result_query {
-                                        this.close_sentence_tool(cx);
+                                InputEvent::Change => {
+                                    let input = query.read(cx);
+                                    if this.result && !input.is_composing() {
+                                        let value = input.value();
+                                        let draft = value.trim();
+                                        if draft.is_empty() {
+                                            this.reset_search();
+                                        } else if draft != this.result_query {
+                                            this.close_sentence_tool(cx);
+                                        }
                                     }
+                                    cx.notify();
                                 }
                                 _ => {}
                             },
@@ -7261,6 +7145,7 @@ fn main() {
                             status: String::new(),
                             result: false,
                             dictionary_stage_generation: 0,
+                            composer_layout: dictionary_composer::ComposerLayout::default(),
                             result_query: String::new(),
                             counted_generation: None,
                             lookup_count: 0,
@@ -7268,6 +7153,9 @@ fn main() {
                             translation_only_mode: false,
                             sentence_tool_panel: None,
                             sentence_tool_copy_feedback: None,
+                            correction: None,
+                            correction_cancelled: None,
+                            correction_copy_feedback: None,
                             ai_status: String::new(),
                             ai_text: String::new(),
                             chinese_headword: None,
@@ -7313,7 +7201,7 @@ fn main() {
                                 input,
                                 |this: &mut MiniTrans, _, event: &InputEvent, cx| {
                                     if matches!(event, InputEvent::Change) {
-                                        this.stop_speech();
+                                        this.clear_pending_speech();
                                         this.settings_dirty = true;
                                         cx.notify();
                                     }
@@ -7330,7 +7218,7 @@ fn main() {
                                     SearchableVec<&'static str>,
                                 >,
                                  cx| {
-                                    this.stop_speech();
+                                    this.clear_pending_speech();
                                     this.settings_dirty = true;
                                     cx.notify();
                                 },

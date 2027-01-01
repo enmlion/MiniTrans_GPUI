@@ -60,16 +60,25 @@ mod tests {
 
 #[cfg(windows)]
 mod native {
+    use rodio::{
+        Decoder, OutputStream, OutputStreamBuilder, Sink, Source,
+        cpal::{
+            platform::{WasapiDevice, WasapiHost},
+            traits::HostTrait,
+        },
+        mixer::Mixer,
+        source::Zero,
+    };
     use std::{
-        io::Write,
-        os::windows::ffi::OsStrExt,
+        io::Cursor,
         ptr::{null, null_mut},
         sync::{
-            Mutex, MutexGuard, TryLockError,
+            Arc, Mutex, MutexGuard, TryLockError,
             atomic::{AtomicBool, Ordering},
+            mpsc::{self, Sender},
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use windows::{
         Win32::{
@@ -84,10 +93,126 @@ mod native {
         },
         core::{PCWSTR, w},
     };
-    use windows_sys::Win32::Media::Multimedia::{mciGetErrorStringW, mciSendStringW};
 
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    const COLD_WINDOW: Duration = Duration::from_secs(1);
+    const COLD_SILENCE: Duration = Duration::from_millis(400);
+    const TAIL_SILENCE: Duration = Duration::from_millis(120);
+    const STALL_TIMEOUT: Duration = Duration::from_secs(5);
     static AUDIO_OUTPUT: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone)]
+    struct PlaybackOutput {
+        mixer: Mixer,
+        opened_at: Instant,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl PlaybackOutput {
+        fn lead_silence(&self, requested_at: Instant) -> Duration {
+            // Compare the click time, even if synthesis took longer than the cold window.
+            if requested_at.saturating_duration_since(self.opened_at) < COLD_WINDOW {
+                COLD_SILENCE
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    struct Endpoint {
+        device: WasapiDevice,
+        _stream: OutputStream,
+        output: PlaybackOutput,
+    }
+
+    fn ensure_output(endpoint: &mut Option<Endpoint>) -> Result<PlaybackOutput, String> {
+        let Some(device) = WasapiHost::new()
+            .ok()
+            .and_then(|host| host.default_output_device())
+        else {
+            *endpoint = None;
+            return Err("找不到可用的音频输出设备。".into());
+        };
+        if let Some(current) = endpoint
+            && current.device == device
+            && !current.output.failed.load(Ordering::Acquire)
+        {
+            return Ok(current.output.clone());
+        }
+
+        *endpoint = None;
+        let failed = Arc::new(AtomicBool::new(false));
+        let stream_failed = Arc::clone(&failed);
+        let mut stream = OutputStreamBuilder::from_device(device.clone().into())
+            .map_err(|_| "找不到可用的音频输出设备。")?
+            .with_error_callback(move |_| stream_failed.store(true, Ordering::Release))
+            .open_stream_or_fallback()
+            .map_err(|_| "无法打开音频输出设备。")?;
+        stream.log_on_drop(false);
+
+        // WASAPI pulls this infinite source even when no utterance is queued.
+        // Keep it outside the finite speech sink so it cannot extend Playing.
+        let config = stream.config();
+        stream
+            .mixer()
+            .add(Zero::new(config.channel_count(), config.sample_rate()));
+        let output = PlaybackOutput {
+            mixer: stream.mixer().clone(),
+            opened_at: Instant::now(),
+            failed,
+        };
+        *endpoint = Some(Endpoint {
+            device,
+            _stream: stream,
+            output: output.clone(),
+        });
+        Ok(output)
+    }
+
+    type OutputRequest = Sender<Result<PlaybackOutput, String>>;
+    static OUTPUT_REQUESTS: Mutex<Option<Sender<OutputRequest>>> = Mutex::new(None);
+
+    pub struct OutputGuard(Option<thread::JoinHandle<()>>);
+
+    pub fn start_output() -> OutputGuard {
+        let (sender, requests) = mpsc::channel::<OutputRequest>();
+        let worker = thread::Builder::new()
+            .name("tts-output".into())
+            .spawn(move || {
+                // Keep WASAPI device access and destruction on the same COM thread.
+                let mut endpoint = None;
+                let _ = ensure_output(&mut endpoint);
+                for reply in requests {
+                    let _ = reply.send(ensure_output(&mut endpoint));
+                }
+            })
+            .ok();
+        *OUTPUT_REQUESTS.lock().unwrap() = Some(sender);
+        OutputGuard(worker)
+    }
+
+    impl Drop for OutputGuard {
+        fn drop(&mut self) {
+            // The only sender lives here. Closing it wakes the idle owner immediately.
+            OUTPUT_REQUESTS.lock().unwrap().take();
+            if let Some(worker) = self.0.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn request_output() -> Result<PlaybackOutput, String> {
+        let (reply, response) = mpsc::channel();
+        let unavailable = "Windows 朗读播放器不可用。";
+        OUTPUT_REQUESTS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or(unavailable)?
+            .send(reply)
+            .map_err(|_| unavailable)?;
+        response.recv().map_err(|_| unavailable)?
+    }
 
     fn wait_for_output(cancelled: &AtomicBool) -> Result<Option<MutexGuard<'static, ()>>, String> {
         while !cancelled.load(Ordering::Acquire) {
@@ -103,103 +228,64 @@ mod native {
     pub fn play_mp3(
         bytes: Vec<u8>,
         cancelled: &AtomicBool,
+        requested_at: Instant,
         started: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(_output) = wait_for_output(cancelled)? else {
             return Ok(());
         };
-        let mut file = tempfile::Builder::new()
-            .prefix("minitrans-tts-")
-            .suffix(".mp3")
-            .tempfile()
-            .map_err(|_| "无法创建朗读音频临时文件。")?;
-        file.write_all(&bytes).map_err(|_| "无法准备 MP3 音频。")?;
-        // Keep the cleanup guard, while releasing the writer before Windows opens the file.
-        let path = file.into_temp_path();
+        let audio = Decoder::new_mp3(Cursor::new(bytes)).map_err(|_| "无法解码 MP3 音频。")?;
+        let tail = Zero::new(audio.channels(), audio.sample_rate()).take_duration(TAIL_SILENCE);
+        let output = request_output()?;
+        let audio_started = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&audio_started);
+        // periodic_access runs on the first sample. Wrap it inside the delay so
+        // pre-roll cannot start the waveform, even when the voice is very short.
+        let audio = audio
+            .periodic_access(Duration::from_secs(1), move |_| {
+                marker.store(true, Ordering::Release)
+            })
+            .delay(output.lead_silence(requested_at));
+
+        // Connect only after both sources are queued so the device cannot run
+        // out of samples between the last syllable and the trailing silence.
+        let (sink, queue) = Sink::new();
+        sink.append(audio);
+        sink.append(tail);
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
+        output.mixer.add(queue);
 
-        let command = "open \""
-            .encode_utf16()
-            .chain(path.as_os_str().encode_wide())
-            .chain("\" type mpegvideo alias minitrans_speech".encode_utf16())
-            .chain([0])
-            .collect::<Vec<_>>();
-        mci(&command, &mut []).map_err(|error| format!("无法打开 MP3 音频：{error}"))?;
-        let _player = MciPlayer;
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        mci_text("play minitrans_speech", &mut [])
-            .map_err(|error| format!("MP3 播放失败：{error}"))?;
         let mut started = Some(started);
-        while !cancelled.load(Ordering::Acquire) {
-            let mut mode = [0; 32];
-            mci_text("status minitrans_speech mode", &mut mode)
-                .map_err(|error| format!("无法读取 MP3 播放状态：{error}"))?;
-            let mode = wide_text(&mode);
-            if mode.trim().eq_ignore_ascii_case("stopped") {
-                break;
+        let mut position = Duration::ZERO;
+        let mut last_progress = Instant::now();
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                sink.stop();
+                return Ok(());
             }
-            if mode.trim().eq_ignore_ascii_case("playing")
+            if output.failed.load(Ordering::Acquire) {
+                return Err("音频输出设备播放失败。".into());
+            }
+            if audio_started.load(Ordering::Acquire)
                 && let Some(notify) = started.take()
             {
                 notify();
             }
+            if sink.empty() {
+                return Ok(());
+            }
+            let current = sink.get_pos();
+            if current != position {
+                position = current;
+                last_progress = Instant::now();
+            } else if last_progress.elapsed() >= STALL_TIMEOUT {
+                output.failed.store(true, Ordering::Release);
+                return Err("音频输出设备未响应。".into());
+            }
             thread::sleep(POLL_INTERVAL);
         }
-        Ok(())
-    }
-
-    struct MciPlayer;
-
-    impl Drop for MciPlayer {
-        fn drop(&mut self) {
-            let _ = mci_text("stop minitrans_speech", &mut []);
-            let _ = mci_text("close minitrans_speech", &mut []);
-        }
-    }
-
-    fn mci_text(command: &str, output: &mut [u16]) -> Result<(), String> {
-        let command = command.encode_utf16().chain([0]).collect::<Vec<_>>();
-        mci(&command, output)
-    }
-
-    fn mci(command: &[u16], output: &mut [u16]) -> Result<(), String> {
-        let output_pointer = if output.is_empty() {
-            null_mut()
-        } else {
-            output.as_mut_ptr()
-        };
-        // The command is NUL-terminated UTF-16 and the output has the specified capacity.
-        let code = unsafe {
-            mciSendStringW(
-                command.as_ptr(),
-                output_pointer,
-                output.len() as u32,
-                null_mut(),
-            )
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        let mut message = [0; 256];
-        // `message` remains writable throughout the call.
-        if unsafe { mciGetErrorStringW(code, message.as_mut_ptr(), message.len() as u32) } != 0 {
-            Err(wide_text(&message))
-        } else {
-            Err(format!("Windows MCI 错误 {code}"))
-        }
-    }
-
-    fn wide_text(value: &[u16]) -> String {
-        let end = value
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(value.len());
-        String::from_utf16_lossy(&value[..end])
     }
 
     pub fn speak_system(
@@ -207,6 +293,7 @@ mod native {
         british: bool,
         rate: f32,
         cancelled: &AtomicBool,
+        requested_at: Instant,
         started: impl FnOnce(),
     ) -> Result<(), String> {
         let Some(_output) = wait_for_output(cancelled)? else {
@@ -228,6 +315,17 @@ mod native {
             .filter(|unit| *unit != 0)
             .chain([0])
             .collect::<Vec<_>>();
+        // SAPI renders independently. Let the running zero source warm the endpoint
+        // first, but still allow SAPI when the shared stream could not be opened.
+        if let Ok(output) = request_output() {
+            let ready = Instant::now() + output.lead_silence(requested_at);
+            while Instant::now() < ready {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                thread::sleep(POLL_INTERVAL.min(ready.saturating_duration_since(Instant::now())));
+            }
+        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -305,12 +403,13 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{play_mp3, speak_system};
+pub use native::{play_mp3, speak_system, start_output};
 
 #[cfg(not(windows))]
 pub fn play_mp3(
     _: Vec<u8>,
     _: &std::sync::atomic::AtomicBool,
+    _: std::time::Instant,
     _: impl FnOnce(),
 ) -> Result<(), String> {
     Err("当前平台未配置 MP3 播放器。".into())
@@ -322,6 +421,7 @@ pub fn speak_system(
     _: bool,
     _: f32,
     _: &std::sync::atomic::AtomicBool,
+    _: std::time::Instant,
     _: impl FnOnce(),
 ) -> Result<(), String> {
     Err("当前平台未配置系统朗读引擎。".into())

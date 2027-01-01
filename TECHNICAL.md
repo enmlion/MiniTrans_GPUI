@@ -4,9 +4,9 @@
 
 ## 1. 构建单元与依赖结构
 
-仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.3.0`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
+仓库根目录的 `Cargo.toml` 定义包 `minitrans-gpui`，版本为 `1.3.3`，edition 为 2024。项目没有显式 `[[bin]]`，Cargo 默认将 `src/main.rs` 作为二进制入口。`Cargo.lock` 记录同一包版本并固定当前依赖解析结果。
 
-构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。文件版本和产品版本的数值字段均为 `1,3,0,0`，字符串均为 `1.3.0`。
+构建 Windows 目标时，`build.rs` 调用 MinGW binutils 的 `windres` 编译应用图标和版本资源。默认从 PATH 查找 `windres`，也可用环境变量 `WINDRES` 指定可执行文件路径。PE 文件版本和产品版本的数值字段均为 `1,3,3,0`，字符串均为 `1.3.3`。
 
 主要依赖分层如下：
 
@@ -16,7 +16,7 @@
 | 本地数据 | `rusqlite`，启用 bundled SQLite |
 | HTTP 与流 | `reqwest`、Tokio、Tokio Tungstenite、`futures-util` |
 | 序列化与校验 | Serde、Serde JSON、SHA-2、UUID |
-| Windows 桌面功能 | `keyring`、`windows`、`windows-sys`、Windows MCI/COM/SAPI 等 API |
+| Windows 桌面功能 | `keyring`、`windows`、`windows-sys`、`rodio`、WASAPI、COM/SAPI |
 | 本地 GPUI 补丁 | `vendor/gpui-base`、`vendor/gpui-component` |
 
 `gpui-base` 和 `gpui-component` 通过 `[patch.crates-io]` 指向 `vendor/`。这些源码与应用编译依赖绑定，更新或移除它们需要同步检查 Cargo patch 和调用方 API。
@@ -30,7 +30,7 @@ cargo run
 
 `cargo check` 检查编译，`cargo run` 构建并运行 GUI。
 
-Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build --release`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.3.0.exe`。`dist/` 属于本地产物目录，由 `.gitignore` 排除，发布时单独上传安装包。
+Windows 安装包由 `installer/minitrans.iss` 定义。在仓库根目录运行 `cargo build --release --target-dir .\target`，再调用 Inno Setup 6 的 `ISCC.exe` 编译脚本。脚本按 `AppVersion` 命名安装包，把 `target/release/minitrans-gpui.exe` 和 `assets/minitrans.ico` 打入 `dist/MiniTrans-Setup-1.3.3.exe`。安装包的 `VersionInfoVersion` 为 `1.3.3.0`。`dist/` 由 `.gitignore` 排除，发布时单独上传安装包。
 
 ## 2. 应用入口与窗口生命周期
 
@@ -52,7 +52,7 @@ Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build -
 
 `render` 按当前页选择词典翻译工作区、设置内容或关于页，并与侧边栏组合。七个侧边栏页面分别对应词典翻译、翻译服务、提示词、常规偏好、外观与动效、缓存管理、关于。缓存管理页面的实现位于 `cache_page.rs`，侧边栏交互位于 `sidebar.rs`，主滚动区域位于 `main_scroll.rs`。
 
-页面切换由 `navigate_to` 一类入口集中协调。切换会停止语音、清除状态提示、关闭菜单，并将当前页面草稿按设置类型保存或恢复。服务、提示词、常规偏好和外观页面使用各自的保存流程。侧边栏折叠状态由设置存储层持久化。
+`navigate_to` 在切换页面时调用 `clear_pending_speech`，清除待触发的悬停朗读、自动朗读和语音提示。已有朗读任务继续执行，后续错误提示随原页面一起清除。切页时还会重置相关设置草稿和菜单。服务、提示词、常规偏好和外观页面使用各自的保存流程。侧边栏折叠状态由设置存储层持久化。
 
 ### 关于页与 Windows 更新
 
@@ -62,7 +62,9 @@ Windows 安装包由 `installer/minitrans.iss` 定义。先运行 `cargo build -
 
 ## 4. 查询与结果状态流
 
-查询输入在 Enter 时提交，Shift+Enter 插入换行。提交前会去除两端空白，空内容直接返回。用户编辑已有查询时，当前结果代次和句子工具状态会失效，正在进行的旧请求不能覆盖较新的查询结果。
+`dictionary_composer.rs` 在三种布局间复用同一个输入状态。欢迎态（`!self.result`）在提交前始终保留翻译方向胶囊、输入区、底部操作栏三行。结果态用 14 px 字号测量文本，单行能放入紧凑布局时，方向、输入和操作同排。显式换行或文本宽度超过紧凑输入区时，布局展开为三行。展开后底栏两端对齐，图标组靠左，「翻译」固定在最右侧。输入区按实际折行数增高，最多显示四行。
+
+Enter 或「翻译」提交去除两端空白的文本，Shift+Enter 插入换行。空白输入跳过提交。主窗口将当前草稿和上次提交的 `result_query` 分开保存。输入法组合结束后，非空草稿与上次提交内容不同时关闭句子工具面板，保留已有结果。清空输入会调用 `reset_search` 取消请求、重置工具和纠错状态，返回欢迎页。
 
 一次查询的主要阶段如下：
 
@@ -97,7 +99,17 @@ flowchart TD
 
 反查得到非空英文词头后，`cached_chinese_explanation_matches_headword` 取核心小节正文中首个显式标记的完整词头，在界面缩短或推断高亮前比较。两端去除空白，忽略 ASCII 大小写，要求全文相等（例如 `can` 与 `canister` 不匹配）。标记缺失或不匹配时重新生成解释。句子缓存键包含目标语言与系统提示词，中文到英文和英文到中文不会共用同一缓存项。
 
-## 5. 句子工具任务
+## 5. 表达纠错与句子工具
+
+### 表达纠错
+
+主窗口 `submit_explanation` 将输入判定为句子后，`check_expression` 独立启动后台纠错请求。输入须包含 ASCII 字母、按空白切分后至少有两段且不含汉字。Youdao 模式跳过纠错。`expression_correction::run` 读取当前服务配置与凭据，通过 `stream_translation_with_cancel` 发送专用校对提示词和原文。纠错与主翻译并行，独立于翻译缓存，命中译文缓存时仍可能产生一次模型请求。
+
+主窗口用独立的取消标记和 `Arc::ptr_eq` 校验纠错任务身份。重新提交或清空时取消旧任务，同一句切换翻译风格时复用纠错任务或结果。请求失败、凭据缺失、响应无效或模型判断无错误时静默跳过纠错，主翻译照常进行。
+
+当句子已有译文，且 JSON 返回 `has_error: true`、非空建议句 `corrected` 和说明 `reason` 时，`correction_card.rs` 在译文下方显示原句、建议句和中文说明。`problematic_text` 去除两端空白后，在原句中取首个精确匹配的连续片段，按 UTF-8 字节范围逐行绘制浅橙色高亮。片段缺失或匹配失败时显示完整原句。建议句支持复制和朗读。
+
+### 语法分析与写作升级
 
 `sentence_tools.rs` 负责语法分析和写作升级任务，`sentence_tool_view.rs` 负责呈现结果。工具任务会检查输入并通过模型客户端请求结构化结果，再校验结果形状并尽量规范化后写入解释缓存。
 
@@ -108,6 +120,8 @@ flowchart TD
 `sidebar.rs` 管理七个页面按钮、焦点和可访问性语义。键盘导航支持 Up、Down、Home、End。折叠/展开会驱动宽度动效，并通过 `settings_store.rs` 保存折叠偏好。
 
 `appearance_motion.rs` 集中处理字体、页面显示过渡和加载视觉。页面切换、欢迎卡片及侧栏动效会考虑减少动态效果偏好。资产图标位于 `assets/sidebar/`，主窗口和托盘图标位于 `assets/`。
+
+输入栏由 `ComposerLayout::frame` 驱动。展开时先拉开各行间距，再将操作图标向左移动。收起时按相反顺序过渡。动画途中改变目标时，从当前插值继续。动效强度为「弱」时过渡用时 180 ms，「标准」和「强」为 380 ms。「关闭」或系统启用减少动态效果时直接切换布局。
 
 ## 7. Windows 选中文本与托盘
 
@@ -199,11 +213,15 @@ endpoint 校验要求 HTTP 或 HTTPS，拒绝 URL 内嵌用户名/密码及 frag
 
 匹配 DashScope host 时走 WebSocket。连接、发送和读取使用 15 秒超时。实现启动任务、发送文本、结束任务并收集二进制音频帧。provider task 错误、连接过早关闭、空输出和超过 32 MiB 都会失败。取消标记通过与异步网络 future 竞争的方式终止当前请求。返回和缓存前会检查 MP3 framing。
 
-Windows `speech_playback.rs` 串行化音频播放。MP3 播放写入临时音频文件并使用 Windows MCI，结束时清理播放器。系统语音经 COM/SAPI 运行，可按文本语言和请求的英语口音选择 voice，并支持取消。非 Windows 播放/系统语音实现返回不可用错误。
+应用在 Windows 上启动时，`speech_playback::start_output` 创建 `tts-output` 线程，用 `rodio` 打开默认 WASAPI 输出设备。混音器持续接收独立的零值音源以静音保活。每次请求输出时重新检查默认设备和流状态，设备变化或流失效时重建。退出应用时 `OutputGuard` 关闭请求通道并等待线程释放设备。
 
-主界面的朗读目标由 `main.rs` 按查询方向选择：中文词条使用反查出的英文词头，中文句子在英文译文有效时使用译文，英文词条和句子使用英文原文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
+MP3 直接从内存解码。若发起朗读时输出流刚打开不足 1 秒，播放器会在语音前加入 400 ms 静音。每段 MP3 末尾附加 120 ms 静音。声波动画在读取首个语音样本后启动，播放完成取决于本次朗读的有限队列。输出流报错或连续 5 秒没有播放进度时返回错误。
 
-朗读按钮的高亮和再次点击停止共用 `speech_playback::toggle_playback` 的判定。当前播放和新请求都来自主窗口句子模式时，按 `ai_generation` 匹配。同一任务的译文在流式追加后仍能停止原朗读，不同任务即使文本相同也会重新播放。其余情况（包括跨窗口操作）按去除两端空白后的实际朗读文本匹配。弹窗隐藏或重新翻译时，`stop_selection_speech` 只取消由划词弹窗发起的朗读，并通知主窗口更新高亮。
+系统离线语音经 COM/SAPI 独立输出，按文本语言和英语口音选择音色。共享输出可用时沿用冷启动等待，打开失败时仍可调用 SAPI。两条播放路径共用互斥锁并支持取消。非 Windows 播放接口返回不可用错误。
+
+主窗口自动朗读时，中文词条使用反查出的英文词头，中文句子在英文译文有效时使用译文，英文词条和句子使用英文原文。输入栏朗读当前草稿，只有草稿与已提交的中文句子一致且英文译文有效时才朗读译文。`tts.rs` 的音频缓存键基于传入文本、模型、音色、语速和 endpoint，因此不同语言的朗读文本自然分开缓存。DashScope 请求沿用配置音色并发送纯文本，不单独设置语言字段。
+
+朗读按钮的高亮和再次点击停止共用 `speech_playback::toggle_playback` 的判定。仅句子模式下的 `SpeechSource::Dictionary` 会记录 `ai_generation`。当前播放和新请求都带有代次时按代次匹配。输入栏、纠错建议句、划词弹窗等其他组合按去除两端空白后的实际朗读文本匹配。切页、隐藏划词弹窗或在弹窗重新翻译时，当前朗读继续。手动选择其他朗读内容会替换当前任务，自动朗读仅在空闲时触发。
 
 TTS 主要边界如下：
 
@@ -231,6 +249,7 @@ TTS 主要边界如下：
 | `src/appearance_motion.rs` | 字体、显示过渡和加载效果 |
 | `src/cache_page.rs` | 缓存管理界面、操作状态和进度呈现 |
 | `src/dictionary.rs` | ECDICT SQLite 读取、中文词头 JSON 解析、词典提示词和安装校验 |
+| `src/dictionary_composer.rs` | 词典翻译输入栏三态布局、测量、过渡和操作按钮 |
 | `src/dictionary_manager.rs` | 词典导入/下载管理 |
 | `src/model_client.rs` | 模型列表与翻译 SSE 请求 |
 | `src/explanation_cache.rs` | 解释缓存 schema、键、导入导出和统计 |
@@ -239,9 +258,11 @@ TTS 主要边界如下：
 | `src/cache_generation.rs` | 文本列表预览、批量生成、取消和重试辅助 |
 | `src/sentence_tools.rs` | 语法/写作工具的请求和结果校验 |
 | `src/sentence_tool_view.rs` | 句子工具的加载、错误及成功视图 |
+| `src/expression_correction.rs` | 表达纠错请求、响应校验和原句错误片段定位 |
+| `src/correction_card.rs` | 纠错卡片、跨行高亮、建议句复制和朗读 |
 | `src/settings_store.rs` | 设置文档读写和 credential store 协作 |
 | `src/tts.rs` | TTS 配置校验、HTTP/WebSocket 合成、音频缓存 |
-| `src/speech_playback.rs` | MP3 播放和 Windows 系统语音 |
+| `src/speech_playback.rs` | Windows 音频输出静音保活、MP3 播放和系统语音 |
 | `src/speech_wave.rs` | 朗读按钮的声波动画，关闭动效时显示静态声波图标 |
 | `src/selection.rs` | 选中文本处理入口 |
 | `src/selection_windows.rs` | 划词工具条与翻译弹窗、窗口消息和译文渲染 |

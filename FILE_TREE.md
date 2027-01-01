@@ -29,9 +29,12 @@ MiniTrans_GPUI/
 │   ├── cache_generation.rs
 │   ├── cache_page.rs
 │   ├── cache_storage.rs
+│   ├── correction_card.rs
 │   ├── dictionary.rs
+│   ├── dictionary_composer.rs
 │   ├── dictionary_manager.rs
 │   ├── explanation_cache.rs
+│   ├── expression_correction.rs
 │   ├── lookup_counts.rs
 │   ├── main.rs
 │   ├── main_scroll.rs

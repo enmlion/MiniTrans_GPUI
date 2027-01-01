@@ -626,8 +626,6 @@ mod windows {
             self.cancel_request();
             self.selected = None;
             self.result_selection = TranslationSelection::default();
-            self.main_view
-                .update(cx, |view, cx| view.stop_selection_speech(cx));
             let visible = self.visible.clone();
             with_native_window(window, cx, move |hwnd| {
                 if !visible.get() {
@@ -653,8 +651,6 @@ mod windows {
             };
             let text = selection.text.clone();
             self.cancel_request();
-            self.main_view
-                .update(cx, |view, cx| view.stop_selection_speech(cx));
             let cancelled = Arc::new(AtomicBool::new(false));
             self.request = Some(cancelled.clone());
             self.generation = self.generation.wrapping_add(1);
